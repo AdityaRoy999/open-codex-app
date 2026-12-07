@@ -48,28 +48,21 @@ jobs:
           name: CodexRemote-ipa
           path: dist/CodexRemote.ipa
 
+      - name: Read packaged app metadata and prepare SideStore source
+        id: metadata
+        run: python3 scripts/update_ios_source.py dist/CodexRemote.ipa
+
       - name: Publish CodexRemote.ipa to GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v1.0.0
-          name: "Codex Remote v1.0.0"
+          tag_name: ${{ steps.metadata.outputs.tag }}
+          name: "Codex Remote v${{ steps.metadata.outputs.version }}"
           make_latest: true
           files: dist/CodexRemote.ipa
 
-      - name: Update SideStore apps.json with exact IPA size & date
+      - name: Publish verified SideStore source
         run: |
-          python3 - << 'PY'
-          import json, os, datetime, pathlib
-          ipa_size = pathlib.Path("dist/CodexRemote.ipa").stat().st_size
-          p = pathlib.Path("apps.json")
-          data = json.loads(p.read_text(encoding="utf-8"))
-          v = data["apps"][0]["versions"][0]
-          v["size"] = ipa_size
-          v["date"] = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-          v["downloadURL"] = f"https://github.com/{os.environ['GITHUB_REPOSITORY']}/releases/latest/download/CodexRemote.ipa"
-          p.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
-          PY
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add apps.json
-          git diff --staged --quiet || (git commit -m "chore: update SideStore apps.json size [skip ci]" && git push)
+          git diff --staged --quiet || (git commit -m "chore: sync SideStore source to packaged app [skip ci]" && git push)
