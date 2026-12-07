@@ -1,0 +1,75 @@
+name: Build iOS IPA & Publish SideStore Repo
+
+on:
+  push:
+    branches: ["main"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-ipa:
+    if: "!contains(github.event.head_commit.message, '[skip ci]')"
+    runs-on: macos-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate Xcode project & build unsigned archive
+        working-directory: ios/CodexRemote
+        run: |
+          xcodegen generate
+          xcodebuild archive \
+            -project CodexRemote.xcodeproj \
+            -scheme CodexRemote \
+            -configuration Release \
+            -sdk iphoneos \
+            -archivePath build/CodexRemote.xcarchive \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGNING_ALLOWED=NO
+
+      - name: Package CodexRemote.ipa
+        run: |
+          mkdir -p dist/Payload
+          cp -R ios/CodexRemote/build/CodexRemote.xcarchive/Products/Applications/CodexRemote.app dist/Payload/
+          cd dist
+          zip -r CodexRemote.ipa Payload
+          ls -lh CodexRemote.ipa
+
+      - name: Upload CodexRemote.ipa workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: CodexRemote-ipa
+          path: dist/CodexRemote.ipa
+
+      - name: Publish CodexRemote.ipa to GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v1.0.0
+          name: "Codex Remote v1.0.0"
+          make_latest: true
+          files: dist/CodexRemote.ipa
+
+      - name: Update SideStore apps.json with exact IPA size & date
+        run: |
+          python3 - << 'PY'
+          import json, os, datetime, pathlib
+          ipa_size = pathlib.Path("dist/CodexRemote.ipa").stat().st_size
+          p = pathlib.Path("apps.json")
+          data = json.loads(p.read_text(encoding="utf-8"))
+          v = data["apps"][0]["versions"][0]
+          v["size"] = ipa_size
+          v["date"] = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+          v["downloadURL"] = f"https://github.com/{os.environ['GITHUB_REPOSITORY']}/releases/latest/download/CodexRemote.ipa"
+          p.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+          PY
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add apps.json
+          git diff --staged --quiet || (git commit -m "chore: update SideStore apps.json size [skip ci]" && git push)

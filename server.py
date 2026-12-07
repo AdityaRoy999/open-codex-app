@@ -1,0 +1,2060 @@
+import asyncio
+import base64
+import hashlib
+import hmac
+import json
+import os
+import re
+import secrets
+import socket
+import sqlite3
+import subprocess
+import sys
+import time
+import urllib.parse
+import urllib.request
+import uuid
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Set
+
+import uvicorn
+import qrcode
+from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, JSONResponse, Response
+from fastapi.staticfiles import StaticFiles
+from starlette.middleware.gzip import GZipMiddleware
+
+APP_DIR = Path(__file__).resolve().parent
+STATIC_DIR = APP_DIR / "static"
+CONFIG_STATE_FILE = APP_DIR / ".remote_state.json"
+CODEX_HOME = Path.home() / ".codex"
+PROXY_SCRIPT = CODEX_HOME / "codex_strip_proxy.py"
+DEFAULT_PORT = int(os.environ.get("CODEX_REMOTE_PORT", "8787"))
+PROXY_PORT = 8899
+
+
+_LAN_IP_CACHE: Dict[str, Any] = {"val": "127.0.0.1", "ts": 0.0}
+_PROXY_CACHE: Dict[str, Any] = {"val": {"online": False, "config": None}, "ts": 0.0}
+_FAST_CACHE: Dict[str, Any] = {}
+
+
+def _stat_sig(p: Path) -> tuple[int, int]:
+    try:
+        st = p.stat()
+        return (st.st_mtime_ns, st.st_size)
+    except OSError:
+        return (0, 0)
+
+
+def _threads_db_sig() -> tuple:
+    return (
+        _stat_sig(CODEX_HOME / "state_5.sqlite"),
+        _stat_sig(CODEX_HOME / "state_5.sqlite-wal"),
+        _stat_sig(CODEX_HOME / ".codex-global-state.json"),
+        _stat_sig(CONFIG_STATE_FILE),
+    )
+
+
+def get_lan_ip() -> str:
+    now = time.monotonic()
+    if now - _LAN_IP_CACHE["ts"] < 10.0:
+        return _LAN_IP_CACHE["val"]
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.connect(("8.8.8.8", 80))
+        ip = s.getsockname()[0]
+        s.close()
+        _LAN_IP_CACHE["val"] = ip
+        _LAN_IP_CACHE["ts"] = now
+        return ip
+    except Exception:
+        return _LAN_IP_CACHE["val"]
+
+
+def find_codex_exe() -> str:
+    env_path = os.environ.get("CODEX_EXE_PATH")
+    if env_path and os.path.exists(env_path):
+        return env_path
+    try:
+        out = subprocess.check_output(
+            ["powershell", "-NoProfile", "-Command", "(Get-AppxPackage OpenAI.Codex | Select-Object -First 1).InstallLocation"],
+            text=True,
+            timeout=8,
+        ).strip()
+        if out:
+            candidate = os.path.join(out, "app", "resources", "codex.exe")
+            if os.path.exists(candidate):
+                return candidate
+    except Exception:
+        pass
+    # Fallback to PATH
+    return "codex"
+
+
+def find_cloudflared() -> Optional[str]:
+    candidates = [
+        r"C:\Program Files (x86)\cloudflared\cloudflared.exe",
+        r"C:\Program Files\cloudflared\cloudflared.exe",
+    ]
+    for c in candidates:
+        if os.path.exists(c):
+            return c
+    return None
+
+
+def load_or_init_auth_state() -> Dict[str, str]:
+    if CONFIG_STATE_FILE.exists():
+        try:
+            data = json.loads(CONFIG_STATE_FILE.read_text(encoding="utf-8"))
+            if data.get("pin") and data.get("secret"):
+                return data
+        except Exception:
+            pass
+    state = {
+        "pin": f"{secrets.randbelow(900000) + 100000}",
+        "secret": secrets.token_hex(24),
+    }
+    CONFIG_STATE_FILE.write_text(json.dumps(state, indent=2), encoding="utf-8")
+    return state
+
+
+AUTH_STATE = load_or_init_auth_state()
+
+
+def make_session_token(pin: str) -> str:
+    return hmac.new(AUTH_STATE["secret"].encode("utf-8"), pin.encode("utf-8"), hashlib.sha256).hexdigest()
+
+
+def is_authorized(token: Optional[str]) -> bool:
+    if not token:
+        return False
+    expected = make_session_token(AUTH_STATE["pin"])
+    return hmac.compare_digest(token.strip(), expected)
+
+
+def is_localhost_request(client_host: Optional[str]) -> bool:
+    return client_host in ("127.0.0.1", "::1", "localhost")
+
+
+def check_proxy_health(force: bool = False) -> Dict[str, Any]:
+    now = time.monotonic()
+    if not force and (now - _PROXY_CACHE["ts"] < 2.5):
+        return _PROXY_CACHE["val"]
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{PROXY_PORT}/dashboard/api/config", timeout=1.0) as r:
+            res = {"online": True, "config": json.loads(r.read().decode("utf-8"))}
+    except Exception:
+        res = {"online": False, "config": None}
+    _PROXY_CACHE["val"] = res
+    _PROXY_CACHE["ts"] = now
+    return res
+
+
+def ensure_proxy_running():
+    if check_proxy_health()["online"]:
+        return
+    if PROXY_SCRIPT.exists():
+        try:
+            creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            subprocess.Popen(
+                [sys.executable, "-u", str(PROXY_SCRIPT)],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                creationflags=creation_flags,
+            )
+        except Exception:
+            pass
+
+
+class CodexAppServerBridge:
+    """Manages a persistent `codex app-server --stdio` subprocess and broadcasts events."""
+
+    def __init__(self):
+        self.proc: Optional[asyncio.subprocess.Process] = None
+        self.next_id: int = 1
+        self.pending: Dict[int, asyncio.Future] = {}
+        self.pending_approvals: Dict[str, Dict[str, Any]] = {}
+        self.ws_clients: Set[WebSocket] = set()
+        self.reader_task: Optional[asyncio.Task] = None
+        self.stderr_task: Optional[asyncio.Task] = None
+        self.lock = asyncio.Lock()
+        self.initialized = False
+        self.codex_exe = find_codex_exe()
+        self.server_info: Dict[str, Any] = {}
+
+    async def start(self):
+        async with self.lock:
+            if self.proc and self.proc.returncode is None and self.initialized:
+                return
+            await self._cleanup_proc()
+            self.codex_exe = find_codex_exe()
+            self.proc = await asyncio.create_subprocess_exec(
+                self.codex_exe,
+                "app-server",
+                "--stdio",
+                stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                limit=32 * 1024 * 1024,
+            )
+            self.reader_task = asyncio.create_task(self._read_loop())
+            self.stderr_task = asyncio.create_task(self._stderr_loop())
+            res = await self._raw_request(
+                "initialize",
+                {
+                    "clientInfo": {"name": "codex-remote", "version": "1.0.0"},
+                    "capabilities": {"experimentalApi": True},
+                },
+                timeout=20.0,
+            )
+            self.server_info = res or {}
+            await self._raw_notify("initialized", {})
+            self.initialized = True
+
+    async def _cleanup_proc(self):
+        self.initialized = False
+        for t in (self.reader_task, self.stderr_task):
+            if t and not t.done():
+                t.cancel()
+        if self.proc and self.proc.returncode is None:
+            try:
+                self.proc.terminate()
+                await asyncio.wait_for(self.proc.wait(), timeout=2.0)
+            except Exception:
+                try:
+                    self.proc.kill()
+                except Exception:
+                    pass
+        self.proc = None
+        for fut in self.pending.values():
+            if not fut.done():
+                fut.set_exception(RuntimeError("Codex app-server restarted"))
+        self.pending.clear()
+
+    async def _stderr_loop(self):
+        assert self.proc and self.proc.stderr
+        try:
+            while True:
+                line = await self.proc.stderr.readline()
+                if not line:
+                    break
+        except asyncio.CancelledError:
+            pass
+
+    async def _read_loop(self):
+        assert self.proc and self.proc.stdout
+        try:
+            while True:
+                raw = await self.proc.stdout.readline()
+                if not raw:
+                    break
+                text = raw.decode("utf-8", errors="replace").strip()
+                if not text:
+                    continue
+                try:
+                    msg = json.loads(text)
+                except Exception:
+                    continue
+
+                if "id" in msg and ("result" in msg or "error" in msg) and "method" not in msg:
+                    req_id = msg["id"]
+                    fut = self.pending.pop(req_id, None)
+                    if fut and not fut.done():
+                        if "error" in msg and msg["error"] is not None:
+                            fut.set_exception(RuntimeError(msg["error"].get("message") or json.dumps(msg["error"])))
+                        else:
+                            fut.set_result(msg.get("result"))
+                elif "id" in msg and "method" in msg:
+                    # Server-initiated request (e.g., approval request)
+                    req_key = str(msg["id"])
+                    self.pending_approvals[req_key] = {
+                        "id": msg["id"],
+                        "method": msg["method"],
+                        "params": msg.get("params", {}),
+                        "createdAt": time.time(),
+                    }
+                    await self.broadcast({
+                        "type": "approval_request",
+                        "requestId": req_key,
+                        "method": msg["method"],
+                        "params": msg.get("params", {}),
+                    })
+                elif "method" in msg:
+                    await self.broadcast({
+                        "type": "rpc_notification",
+                        "method": msg["method"],
+                        "params": msg.get("params", {}),
+                    })
+        except asyncio.CancelledError:
+            pass
+        except Exception as e:
+            await self.broadcast({"type": "bridge_error", "message": str(e)})
+        finally:
+            self.initialized = False
+
+    async def _raw_notify(self, method: str, params: Dict[str, Any]):
+        if not self.proc or not self.proc.stdin:
+            raise RuntimeError("app-server not running")
+        payload = json.dumps({"jsonrpc": "2.0", "method": method, "params": params}) + "\n"
+        self.proc.stdin.write(payload.encode("utf-8"))
+        await self.proc.stdin.drain()
+
+    async def _raw_request(self, method: str, params: Optional[Dict[str, Any]] = None, timeout: float = 30.0) -> Any:
+        if not self.proc or not self.proc.stdin:
+            raise RuntimeError("app-server not running")
+        req_id = self.next_id
+        self.next_id += 1
+        loop = asyncio.get_running_loop()
+        fut = loop.create_future()
+        self.pending[req_id] = fut
+        payload = json.dumps({"jsonrpc": "2.0", "id": req_id, "method": method, "params": params or {}}) + "\n"
+        self.proc.stdin.write(payload.encode("utf-8"))
+        await self.proc.stdin.drain()
+        return await asyncio.wait_for(fut, timeout=timeout)
+
+    async def request(self, method: str, params: Optional[Dict[str, Any]] = None, timeout: float = 30.0) -> Any:
+        if not self.initialized or not self.proc or self.proc.returncode is not None:
+            await self.start()
+        return await self._raw_request(method, params, timeout=timeout)
+
+    async def respond_approval(self, request_key: str, decision_payload: Dict[str, Any]):
+        req = self.pending_approvals.pop(request_key, None)
+        if not req:
+            raise HTTPException(status_code=404, detail="Approval request not found or already resolved")
+        if not self.proc or not self.proc.stdin:
+            raise HTTPException(status_code=503, detail="app-server not running")
+        msg = {"jsonrpc": "2.0", "id": req["id"], "result": decision_payload}
+        self.proc.stdin.write((json.dumps(msg) + "\n").encode("utf-8"))
+        await self.proc.stdin.drain()
+        await self.broadcast({"type": "approval_resolved", "requestId": request_key})
+
+    async def broadcast(self, event: Dict[str, Any]):
+        if not self.ws_clients:
+            return
+        dead: List[WebSocket] = []
+        txt = json.dumps(event, ensure_ascii=False)
+        for ws in list(self.ws_clients):
+            try:
+                await ws.send_text(txt)
+            except Exception:
+                dead.append(ws)
+        for ws in dead:
+            self.ws_clients.discard(ws)
+
+
+class TunnelManager:
+    """Manages optional cloudflared quick tunnel for 4G/5G remote access."""
+
+    def __init__(self):
+        self.proc: Optional[subprocess.Popen] = None
+        self.url: Optional[str] = None
+        self.error: Optional[str] = None
+        self.starting: bool = False
+        self._reader_task: Optional[asyncio.Task] = None
+
+    async def start(self, port: int) -> Dict[str, Any]:
+        if self.proc and self.proc.poll() is None and self.url:
+            return {"running": True, "url": self.url}
+        exe = find_cloudflared()
+        if not exe:
+            self.error = "cloudflared.exe not found"
+            return {"running": False, "error": self.error}
+        await self.stop()
+        self.error = None
+        self.url = None
+        self.starting = True
+        creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        self.proc = subprocess.Popen(
+            [exe, "tunnel", "--url", f"http://127.0.0.1:{port}", "--no-autoupdate"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            creationflags=creation_flags,
+        )
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + 18.0
+        pattern = re.compile(r"https://[a-zA-Z0-9-]+\.trycloudflare\.com")
+        while loop.time() < deadline:
+            if self.proc.poll() is not None:
+                self.error = "cloudflared exited unexpectedly"
+                self.starting = False
+                return {"running": False, "error": self.error}
+            line = await asyncio.to_thread(self.proc.stdout.readline)
+            if line:
+                m = pattern.search(line)
+                if m:
+                    self.url = m.group(0)
+                    self.starting = False
+                    self._reader_task = asyncio.create_task(self._drain_output())
+                    return {"running": True, "url": self.url}
+            await asyncio.sleep(0.05)
+        self.starting = False
+        self.error = "Timed out waiting for Cloudflare tunnel URL"
+        await self.stop()
+        return {"running": False, "error": self.error}
+
+    async def _drain_output(self):
+        try:
+            while self.proc and self.proc.poll() is None:
+                line = await asyncio.to_thread(self.proc.stdout.readline)
+                if not line:
+                    break
+        except Exception:
+            pass
+
+    async def stop(self):
+        if self._reader_task and not self._reader_task.done():
+            self._reader_task.cancel()
+        if self.proc and self.proc.poll() is None:
+            try:
+                self.proc.terminate()
+            except Exception:
+                pass
+        self.proc = None
+        self.url = None
+        self.starting = False
+
+    def status(self) -> Dict[str, Any]:
+        alive = bool(self.proc and self.proc.poll() is None)
+        if not alive:
+            self.url = None
+        return {
+            "available": bool(find_cloudflared()),
+            "running": alive and bool(self.url),
+            "url": self.url if alive else None,
+            "error": self.error,
+        }
+
+
+def _to_camel_type(t: str) -> str:
+    if not t:
+        return "unknown"
+    return t[0].lower() + t[1:]
+
+
+def _format_cmd_val(cmd: Any) -> str:
+    if isinstance(cmd, list):
+        return " ".join(str(x) for x in cmd)
+    return str(cmd or "")
+
+
+def normalize_rollout_item(it: Dict[str, Any]) -> Dict[str, Any]:
+    """Normalize rollout `.jsonl` PascalCase/snake_case item_completed items into camelCase ThreadItem shape."""
+    if not isinstance(it, dict):
+        return {}
+    raw_type = it.get("type", "")
+    t = _to_camel_type(raw_type)
+    out: Dict[str, Any] = {"type": t, "id": it.get("id")}
+
+    if t == "userMessage":
+        out["content"] = it.get("content", [])
+    elif t == "agentMessage":
+        if "text" in it and it.get("text") is not None:
+            out["text"] = it.get("text", "")
+        else:
+            parts = []
+            for c in it.get("content", []) or []:
+                if isinstance(c, dict) and c.get("text"):
+                    parts.append(str(c["text"]))
+            out["text"] = "\n".join(parts)
+        out["phase"] = it.get("phase")
+    elif t == "reasoning":
+        out["summary"] = it.get("summary") if "summary" in it else (it.get("summary_text") or [])
+        out["content"] = it.get("content") if "content" in it else (it.get("raw_content") or [])
+    elif t == "commandExecution":
+        out["command"] = _format_cmd_val(it.get("command"))
+        out["cwd"] = it.get("cwd")
+        out["status"] = it.get("status", "completed")
+        out["aggregatedOutput"] = it.get("aggregatedOutput") if "aggregatedOutput" in it else (it.get("aggregated_output") or "")
+        out["exitCode"] = it.get("exitCode") if "exitCode" in it else it.get("exit_code")
+        out["durationMs"] = it.get("durationMs") if "durationMs" in it else it.get("duration")
+    elif t == "fileChange":
+        changes = it.get("changes")
+        if isinstance(changes, dict):
+            norm_changes = []
+            for path_k, info in changes.items():
+                if isinstance(info, dict):
+                    norm_changes.append({
+                        "kind": info.get("type") or info.get("kind") or "update",
+                        "path": path_k,
+                        "diff": info.get("unified_diff") or info.get("diff") or info.get("content") or "",
+                    })
+            out["changes"] = norm_changes
+        else:
+            out["changes"] = changes or []
+        out["status"] = it.get("status", "completed")
+    elif t in ("mcpToolCall", "dynamicToolCall"):
+        out["server"] = it.get("server")
+        out["tool"] = it.get("tool")
+        out["status"] = it.get("status", "completed")
+        out["arguments"] = it.get("arguments")
+        out["result"] = it.get("result")
+        out["error"] = it.get("error")
+        out["durationMs"] = it.get("durationMs") if "durationMs" in it else it.get("duration")
+    elif t == "subAgentActivity":
+        out["kind"] = it.get("kind")
+        out["model"] = it.get("model")
+        out["reasoningEffort"] = it.get("reasoningEffort") or it.get("reasoning_effort")
+        out["agentThreadId"] = it.get("agentThreadId") or it.get("agent_thread_id")
+        out["agentPath"] = it.get("agentPath") or it.get("agent_path")
+    elif t == "collabAgentToolCall":
+        out["tool"] = it.get("tool")
+        out["status"] = it.get("status")
+        out["senderThreadId"] = it.get("senderThreadId") or it.get("sender_thread_id")
+        out["receiverThreadIds"] = it.get("receiverThreadIds") or it.get("receiver_thread_ids") or []
+        out["prompt"] = it.get("prompt")
+        out["agentsStates"] = it.get("agentsStates") or it.get("agents_states")
+    elif t == "imageView":
+        out["path"] = it.get("path")
+    elif t == "webSearch":
+        out["query"] = it.get("query")
+        out["action"] = it.get("action")
+    elif t == "plan":
+        out["text"] = it.get("text", "")
+    else:
+        for k, v in it.items():
+            if k not in out:
+                out[k] = v
+    return out
+
+
+class RolloutWatcher:
+    """Watches Desktop rollout .jsonl files so PC Desktop activity streams live to the phone."""
+
+    UUID_RE = re.compile(r"([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})\.jsonl$")
+
+    def __init__(self, bridge: CodexAppServerBridge):
+        self.bridge = bridge
+        self.watched_threads: Dict[str, Dict[str, Any]] = {}
+        self.active_threads: Dict[str, str] = {}
+        self.task: Optional[asyncio.Task] = None
+        self._last_scan: float = 0.0
+
+    def watch(self, thread_id: str, path: Optional[str], start_at_end: bool = True):
+        if not path or not os.path.exists(path):
+            return
+        if thread_id in self.watched_threads and self.watched_threads[thread_id]["path"] == path:
+            return
+        size = 0
+        if start_at_end:
+            try:
+                size = os.path.getsize(path)
+            except OSError:
+                size = 0
+        self.watched_threads[thread_id] = {"path": path, "offset": size}
+
+    def scan_recent_sessions(self):
+        sessions_dir = CODEX_HOME / "sessions"
+        if not sessions_dir.exists():
+            return
+        now = time.time()
+        try:
+            # Check recent day folders quickly (up to 3 newest date subdirs)
+            for y_dir in sorted(sessions_dir.iterdir(), reverse=True)[:2]:
+                if not y_dir.is_dir():
+                    continue
+                for m_dir in sorted(y_dir.iterdir(), reverse=True)[:2]:
+                    if not m_dir.is_dir():
+                        continue
+                    for d_dir in sorted(m_dir.iterdir(), reverse=True)[:3]:
+                        if not d_dir.is_dir():
+                            continue
+                        for fpath in d_dir.glob("*.jsonl"):
+                            try:
+                                st = fpath.stat()
+                            except OSError:
+                                continue
+                            if now - st.st_mtime > 600:
+                                continue
+                            m = self.UUID_RE.search(fpath.name)
+                            if not m:
+                                continue
+                            tid = m.group(1)
+                            if tid not in self.watched_threads:
+                                # Start at end for already-idle old files, 0 if brand new (<10s old)
+                                start_end = (now - st.st_ctime) > 10.0
+                                self.watch(tid, str(fpath), start_at_end=start_end)
+        except Exception:
+            pass
+
+    def start(self):
+        if not self.task or self.task.done():
+            self.task = asyncio.create_task(self._loop())
+
+    async def _loop(self):
+        last_db_sig = _threads_db_sig()
+        try:
+            while True:
+                await asyncio.sleep(0.05)
+                now = time.time()
+                if now - self._last_scan > 1.5:
+                    self._last_scan = now
+                    await asyncio.to_thread(self.scan_recent_sessions)
+                cur_db_sig = _threads_db_sig()
+                if cur_db_sig != last_db_sig:
+                    last_db_sig = cur_db_sig
+                    _FAST_CACHE.pop("threads_base", None)
+                    await self.bridge.broadcast({"type": "threads_changed"})
+                for tid, info in list(self.watched_threads.items()):
+                    p = info["path"]
+                    try:
+                        size = os.path.getsize(p)
+                    except OSError:
+                        continue
+                    if size <= info["offset"]:
+                        continue
+                    _FAST_CACHE.pop(f"thread:{tid}", None)
+                    if not self.bridge.ws_clients:
+                        info["offset"] = size
+                        continue
+                    try:
+                        with open(p, "r", encoding="utf-8", errors="replace") as f:
+                            f.seek(info["offset"])
+                            chunk = f.read()
+                            info["offset"] = f.tell()
+                        for line in chunk.splitlines():
+                            line = line.strip()
+                            if not line:
+                                continue
+                            try:
+                                obj = json.loads(line)
+                            except Exception:
+                                continue
+                            otype = obj.get("type")
+                            if otype == "event_msg":
+                                payload = obj.get("payload", {})
+                                pt = payload.get("type")
+                                if pt == "task_started":
+                                    self.active_threads[tid] = "Codex working..."
+                                elif pt in ("task_complete", "turn_aborted"):
+                                    self.active_threads.pop(tid, None)
+                                elif pt == "item_completed":
+                                    raw_it = payload.get("item", {})
+                                    norm_it = normalize_rollout_item(raw_it)
+                                    it_type = norm_it.get("type")
+                                    if it_type == "commandExecution":
+                                        self.active_threads[tid] = "Finished command, continuing..."
+                                    elif it_type == "reasoning":
+                                        self.active_threads[tid] = "Thinking..."
+                                    elif it_type == "subAgentActivity":
+                                        self.active_threads[tid] = f"Subagent: {norm_it.get('kind') or 'running'}"
+                                    await self.bridge.broadcast({
+                                        "type": "rollout_event",
+                                        "threadId": tid,
+                                        "turnId": payload.get("turn_id"),
+                                        "event": payload,
+                                        "normalizedItem": norm_it,
+                                    })
+                                    continue
+
+                                if pt in (
+                                    "task_started", "task_complete", "turn_aborted", "token_count",
+                                    "agent_message", "agent_reasoning", "exec_command_begin", "exec_command_end",
+                                    "mcp_tool_call_begin", "mcp_tool_call_end", "patch_apply_begin", "patch_apply_end",
+                                    "web_search_begin", "web_search_end", "error", "warning",
+                                ):
+                                    await self.bridge.broadcast({
+                                        "type": "rollout_event",
+                                        "threadId": tid,
+                                        "turnId": payload.get("turn_id"),
+                                        "event": payload,
+                                    })
+                            elif otype == "response_item":
+                                pl = obj.get("payload", {})
+                                rt = pl.get("type")
+                                label = None
+                                if rt == "custom_tool_call":
+                                    label = f"Calling {pl.get('name') or 'tool'}..."
+                                elif rt == "function_call":
+                                    label = f"Calling {pl.get('name') or 'function'}..."
+                                elif rt == "web_search_call":
+                                    label = "Searching the web..."
+                                elif rt == "reasoning":
+                                    label = "Thinking..."
+                                elif rt == "message" and pl.get("role") == "assistant":
+                                    label = "Writing response..."
+                                if label:
+                                    self.active_threads[tid] = label
+                                    await self.bridge.broadcast({
+                                        "type": "rollout_activity",
+                                        "threadId": tid,
+                                        "statusText": label,
+                                        "responseType": rt,
+                                    })
+                    except Exception:
+                        pass
+        except asyncio.CancelledError:
+            pass
+
+
+bridge = CodexAppServerBridge()
+tunnel = TunnelManager()
+watcher = RolloutWatcher(bridge)
+
+app = FastAPI(title="Codex Remote Control")
+app.add_middleware(GZipMiddleware, minimum_size=500)
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+
+@app.exception_handler(RuntimeError)
+async def runtime_error_handler(request: Request, exc: RuntimeError):
+    return JSONResponse(status_code=400, content={"detail": str(exc)})
+
+
+def extract_token(request: Request) -> Optional[str]:
+    auth = request.headers.get("Authorization", "")
+    if auth.lower().startswith("bearer "):
+        return auth[7:].strip()
+    if request.cookies.get("codex_remote_token"):
+        return request.cookies.get("codex_remote_token")
+    if request.query_params.get("token"):
+        return request.query_params.get("token")
+    return None
+
+
+def require_auth(request: Request):
+    # Allow explicit pairing/auth via token or cookie; allow localhost PC browser seamless access to pairing info only
+    token = extract_token(request)
+    if is_authorized(token):
+        return
+    if is_localhost_request(request.client.host if request.client else None):
+        return
+    raise HTTPException(status_code=401, detail="Unauthorized: PIN login required")
+
+
+async def _refresh_settings_cache() -> Dict[str, Any]:
+    async def safe_req(m, p):
+        try:
+            return await bridge.request(m, p, timeout=8.0)
+        except Exception:
+            return None
+
+    cfg, feats, provs, mcps, caps_skills, caps_plugins = await asyncio.gather(
+        safe_req("config/read", {}),
+        safe_req("experimentalFeature/list", {}),
+        safe_req("modelProvider/list", {}),
+        safe_req("mcpServerStatus/list", {"limit": 50}),
+        safe_req("skills/list", {}),
+        safe_req("plugin/installed", {}),
+    )
+    raw_cfg = (cfg or {}).get("config", {})
+    slim_cfg = {
+        "model": raw_cfg.get("model"),
+        "review_model": raw_cfg.get("review_model"),
+        "model_reasoning_effort": raw_cfg.get("model_reasoning_effort"),
+        "model_provider": raw_cfg.get("model_provider"),
+        "web_search": raw_cfg.get("web_search") or "live",
+        "approval_policy": raw_cfg.get("approval_policy"),
+        "sandbox_mode": raw_cfg.get("sandbox_mode"),
+    }
+    archived = []
+    db_path = CODEX_HOME / "state_5.sqlite"
+    if db_path.exists():
+        try:
+            conn = sqlite3.connect(f"file:{db_path.as_posix()}?mode=ro", uri=True, timeout=2.0)
+            conn.row_factory = sqlite3.Row
+            for r in conn.execute("SELECT id, name, title, cwd, updated_at FROM threads WHERE archived = 1 ORDER BY updated_at DESC LIMIT 30").fetchall():
+                archived.append({
+                    "id": r["id"],
+                    "name": r["name"] or _clean_thread_preview(r["title"]) or "Untitled",
+                    "cwd": str(r["cwd"] or "").replace("\\\\?\\", ""),
+                    "updatedAt": r["updated_at"] or 0,
+                })
+            conn.close()
+        except Exception:
+            pass
+
+    payload = {
+        "config": slim_cfg,
+        "features": [
+            {"name": f.get("name"), "displayName": f.get("displayName"), "description": f.get("description"), "stage": f.get("stage"), "enabled": f.get("enabled")}
+            for f in (feats or {}).get("data", []) if f.get("displayName") or f.get("stage") != "removed"
+        ],
+        "providers": [
+            {"id": p.get("id"), "name": p.get("name"), "baseUrl": p.get("baseUrl")}
+            for p in (provs or {}).get("data", [])
+        ],
+        "mcps": [
+            {"name": m.get("name"), "authStatus": m.get("authStatus"), "toolCount": len(m.get("tools") or {})}
+            for m in (mcps or {}).get("data", [])
+        ],
+        "skills": [
+            {"name": sk.get("name"), "shortDescription": sk.get("shortDescription") or sk.get("description") or "", "path": sk.get("path"), "enabled": sk.get("enabled", True)}
+            for e in (caps_skills or {}).get("data", []) for sk in e.get("skills", [])
+        ],
+        "plugins": [
+            {"id": pl.get("id"), "name": (pl.get("interface") or {}).get("displayName") or pl.get("name"), "marketplace": mp.get("name"), "enabled": pl.get("enabled", True)}
+            for mp in (caps_plugins or {}).get("marketplaces", [])
+            for pl in mp.get("plugins", []) if pl.get("installed")
+        ],
+        "archived": archived,
+    }
+    _FAST_CACHE["settings"] = {"val": payload, "ts": time.monotonic()}
+    return payload
+
+
+async def _refresh_models_cache() -> Dict[str, Any]:
+    res, cfg = await asyncio.gather(bridge.request("model/list", {}), bridge.request("config/read", {}))
+    raw_cfg = cfg.get("config", {})
+    payload = {
+        "models": res.get("data", []),
+        "config": {"model": raw_cfg.get("model"), "model_reasoning_effort": raw_cfg.get("model_reasoning_effort")},
+    }
+    _FAST_CACHE["models"] = {"val": payload, "ts": time.monotonic()}
+    return payload
+
+
+async def _refresh_capabilities_cache(cwd: Optional[str]) -> Dict[str, Any]:
+    async def safe_req(method: str, params: Dict[str, Any]):
+        try:
+            return await bridge.request(method, params, timeout=8.0)
+        except Exception:
+            return None
+    sr, pr, mr = await asyncio.gather(
+        safe_req("skills/list", {"cwds": [cwd]} if cwd else {}),
+        safe_req("plugin/installed", {}),
+        safe_req("mcpServerStatus/list", {"limit": 50}),
+    )
+    payload = {
+        "skills": [
+            {"name": sk.get("name"), "description": sk.get("shortDescription") or sk.get("description") or "", "path": sk.get("path"), "enabled": sk.get("enabled", True)}
+            for entry in (sr or {}).get("data", []) for sk in entry.get("skills", [])
+        ],
+        "plugins": [
+            {"id": pl.get("id"), "name": (pl.get("interface") or {}).get("displayName") or pl.get("name") or pl.get("id"), "slug": pl.get("name"), "marketplace": mp.get("name", ""), "description": (pl.get("interface") or {}).get("shortDescription") or mp.get("name", "") or "", "enabled": pl.get("enabled", True)}
+            for mp in (pr or {}).get("marketplaces", []) for pl in mp.get("plugins", []) if pl.get("installed")
+        ],
+        "mcps": [
+            {"name": m.get("name"), "pluginId": m.get("pluginId"), "authStatus": m.get("authStatus"), "toolCount": len(m.get("tools") or {})}
+            for m in (mr or {}).get("data", [])
+        ],
+    }
+    _FAST_CACHE[f"cap:{cwd or ''}"] = {"val": payload, "ts": time.monotonic()}
+    return payload
+
+
+async def _prewarm_loop():
+    await asyncio.sleep(0.2)
+    while True:
+        try:
+            await asyncio.gather(_refresh_models_cache(), _refresh_settings_cache(), _refresh_capabilities_cache(None), return_exceptions=True)
+        except Exception:
+            pass
+        await asyncio.sleep(25.0)
+
+
+@app.on_event("startup")
+async def on_startup():
+    ensure_proxy_running()
+    await bridge.start()
+    watcher.start()
+    asyncio.create_task(_prewarm_loop())
+    if os.environ.get("CODEX_REMOTE_TUNNEL") == "1":
+        asyncio.create_task(tunnel.start(DEFAULT_PORT))
+
+
+@app.on_event("shutdown")
+async def on_shutdown():
+    if watcher.task:
+        watcher.task.cancel()
+    await tunnel.stop()
+    await bridge._cleanup_proc()
+
+
+@app.post("/api/auth/login")
+async def api_login(request: Request):
+    body = await request.json()
+    pin = str(body.get("pin", "")).strip()
+    token_in = str(body.get("token", "")).strip()
+    if pin and hmac.compare_digest(pin, AUTH_STATE["pin"]):
+        tok = make_session_token(AUTH_STATE["pin"])
+    elif token_in and is_authorized(token_in):
+        tok = token_in
+    else:
+        raise HTTPException(status_code=401, detail="Invalid PIN")
+    resp = JSONResponse({"ok": True, "token": tok})
+    resp.set_cookie("codex_remote_token", tok, httponly=True, samesite="lax", max_age=86400 * 30)
+    return resp
+
+
+@app.get("/api/auth/check")
+async def api_auth_check(request: Request):
+    host = request.client.host if request.client else None
+    tok = extract_token(request)
+    authed = is_authorized(tok) or is_localhost_request(host)
+    return {
+        "authenticated": authed,
+        "isLocalhost": is_localhost_request(host),
+    }
+
+
+@app.get("/api/status")
+async def api_status(request: Request):
+    require_auth(request)
+    host = request.client.host if request.client else None
+    is_local = is_localhost_request(host)
+    port = request.url.port or DEFAULT_PORT
+    lan_ip = get_lan_ip()
+    token = make_session_token(AUTH_STATE["pin"])
+    proxy = check_proxy_health()
+    res: Dict[str, Any] = {
+        "appServerOnline": bool(bridge.initialized and bridge.proc and bridge.proc.returncode is None),
+        "proxy": proxy,
+        "tunnel": tunnel.status(),
+        "lanUrl": f"http://{lan_ip}:{port}",
+        "localUrl": f"http://127.0.0.1:{port}",
+        "pendingApprovals": list(bridge.pending_approvals.values()),
+        "activeThreads": dict(watcher.active_threads),
+    }
+    if is_local:
+        res["pin"] = AUTH_STATE["pin"]
+        res["pairToken"] = token
+        res["lanPairUrl"] = f"http://{lan_ip}:{port}/?pair={token}"
+        if res["tunnel"].get("url"):
+            res["tunnelPairUrl"] = f"{res['tunnel']['url']}/?pair={token}"
+    return res
+
+
+@app.post("/api/auth/rotate-pin")
+async def api_rotate_pin(request: Request):
+    host = request.client.host if request.client else None
+    if not is_localhost_request(host):
+        require_auth(request)
+    AUTH_STATE["pin"] = f"{secrets.randbelow(900000) + 100000}"
+    CONFIG_STATE_FILE.write_text(json.dumps(AUTH_STATE, indent=2), encoding="utf-8")
+    return {"ok": True, "pin": AUTH_STATE["pin"], "pairToken": make_session_token(AUTH_STATE["pin"])}
+
+
+@app.post("/api/tunnel/start")
+async def api_tunnel_start(request: Request):
+    require_auth(request)
+    port = request.url.port or DEFAULT_PORT
+    res = await tunnel.start(port)
+    if res.get("running") and res.get("url"):
+        token = make_session_token(AUTH_STATE["pin"])
+        res["pairUrl"] = f"{res['url']}/?pair={token}"
+    return res
+
+
+@app.post("/api/tunnel/stop")
+async def api_tunnel_stop(request: Request):
+    require_auth(request)
+    await tunnel.stop()
+    return {"running": False}
+
+
+@app.get("/api/models")
+async def api_models(request: Request):
+    require_auth(request)
+    c = _FAST_CACHE.get("models")
+    if c and (time.monotonic() - c["ts"] < 60.0):
+        return c["val"]
+    return await _refresh_models_cache()
+
+
+def _norm_cwd(p: Optional[str]) -> str:
+    s = str(p or "").strip()
+    if s.startswith("\\\\?\\"):
+        s = s[4:]
+    return s.rstrip("\\/").lower()
+
+
+def _clean_thread_preview(text: Optional[str]) -> str:
+    s = str(text or "").strip()
+    if "# Files mentioned by the user:" in s or "# Files pasted by the user:" in s:
+        m = re.search(r"##\s*My request:\s*\n([\s\S]*)", s)
+        if m:
+            s = m.group(1).strip()
+    s = re.sub(r"\[Image:\s*[^\]]+\]", "", s).strip()
+    return s
+
+
+def _read_codex_desktop_sidebar_state() -> Dict[str, Any]:
+    projects: List[Dict[str, Any]] = []
+    project_roots: List[Dict[str, str]] = []
+    db_threads: Dict[str, Dict[str, Any]] = {}
+    pinned_ids: List[str] = []
+    assignments: Dict[str, str] = {}
+    legacy_to_canon: Dict[str, str] = {}
+
+    gs_path = CODEX_HOME / ".codex-global-state.json"
+    if gs_path.exists():
+        try:
+            gs = json.loads(gs_path.read_text(encoding="utf-8"))
+            for p_item in gs.get("pinned-thread-ids") or []:
+                if isinstance(p_item, str) and p_item not in pinned_ids:
+                    pinned_ids.append(p_item)
+            migrated = gs.get("electron-owner-value:app-server-migrated-pinned-thread-ids-by-host:signed-out") or {}
+            if not migrated:
+                for k, v in gs.items():
+                    if k.startswith("electron-owner-value:app-server-migrated-pinned-thread-ids-by-host:") and isinstance(v, dict):
+                        migrated = v
+                        break
+            for lst in migrated.values():
+                if isinstance(lst, list):
+                    for tid in lst:
+                        if isinstance(tid, str) and tid not in pinned_ids:
+                            pinned_ids.append(tid)
+            lmap = gs.get("app-server-project-id-by-legacy-project-id-by-host") or {}
+            for host_map in lmap.values():
+                if isinstance(host_map, dict):
+                    legacy_to_canon.update(host_map)
+            raw_assign = gs.get("thread-project-assignments") or {}
+            for tid, info in raw_assign.items():
+                if isinstance(info, dict) and info.get("projectId"):
+                    assignments[tid] = legacy_to_canon.get(info["projectId"], info["projectId"])
+        except Exception:
+            pass
+
+    # Merge remote pin overrides persisted in CONFIG_STATE_FILE
+    remote_pins = AUTH_STATE.get("pinnedIds") or []
+    remote_unpins = set(AUTH_STATE.get("unpinnedIds") or [])
+    pinned_ids = [tid for tid in pinned_ids if tid not in remote_unpins]
+    for tid in remote_pins:
+        if tid not in pinned_ids and tid not in remote_unpins:
+            pinned_ids.insert(0, tid)
+
+    db_path = CODEX_HOME / "state_5.sqlite"
+    if db_path.exists():
+        try:
+            uri = f"file:{db_path.as_posix()}?mode=ro"
+            conn = sqlite3.connect(uri, uri=True, timeout=2.0)
+            conn.row_factory = sqlite3.Row
+            cur = conn.cursor()
+            for r in cur.execute("SELECT id, name, position FROM projects ORDER BY position ASC").fetchall():
+                projects.append({"id": r["id"], "name": r["name"], "position": r["position"], "roots": []})
+            proj_by_id = {p["id"]: p for p in projects}
+            for r in cur.execute("SELECT project_id, path FROM project_roots ORDER BY position ASC").fetchall():
+                rp = str(r["path"] or "").rstrip("\\/")
+                if rp and r["project_id"] in proj_by_id:
+                    proj_by_id[r["project_id"]]["roots"].append(rp)
+                    project_roots.append({"project_id": r["project_id"], "path": rp, "norm": _norm_cwd(rp)})
+            rows = cur.execute(
+                "SELECT id, title, name, cwd, source, tokens_used, is_pinned, project_id, updated_at, created_at, first_user_message, model, reasoning_effort, git_branch "
+                "FROM threads WHERE archived = 0 ORDER BY updated_at DESC"
+            ).fetchall()
+            for r in rows:
+                src = str(r["source"] or "")
+                if "subagent" in src.lower() or src == "exec":
+                    continue
+                if r["is_pinned"] and r["id"] not in pinned_ids and r["id"] not in remote_unpins:
+                    pinned_ids.append(r["id"])
+                db_threads[r["id"]] = dict(r)
+            conn.close()
+        except Exception:
+            pass
+
+    project_roots.sort(key=lambda x: len(x["norm"]), reverse=True)
+    return {
+        "projects": projects,
+        "projectRoots": project_roots,
+        "dbThreads": db_threads,
+        "pinnedIds": pinned_ids,
+        "assignments": assignments,
+    }
+
+
+@app.get("/api/threads")
+async def api_threads(request: Request):
+    require_auth(request)
+    search = (request.query_params.get("search") or "").strip().lower()
+    db_sig = _threads_db_sig()
+    cached = _FAST_CACHE.get("threads_base")
+    if cached and cached.get("sig") == db_sig:
+        base_payload = cached["val"]
+    else:
+        sidebar = await asyncio.to_thread(_read_codex_desktop_sidebar_state)
+        projects = sidebar["projects"]
+        proj_by_id = {p["id"]: p for p in projects}
+        roots = sidebar["projectRoots"]
+        db_threads = sidebar["dbThreads"]
+        assignments = sidebar["assignments"]
+        pinned_ids = sidebar["pinnedIds"]
+
+        # Only call thread/list if SQLite had zero rows (otherwise SQLite + WAL is authoritative & ~100x faster!)
+        rpc_by_id: Dict[str, Dict[str, Any]] = {}
+        if not db_threads:
+            res = await bridge.request("thread/list", {"limit": 200, "sortKey": "updated_at", "sortDirection": "desc", "sourceKinds": ["cli", "vscode", "appServer"]})
+            for t in res.get("data", []):
+                if t.get("id"):
+                    rpc_by_id[t["id"]] = t
+
+        def resolve_project_id(tid: str, cwd: str, db_row: Optional[Dict[str, Any]]) -> Optional[str]:
+            if db_row and db_row.get("project_id") and db_row["project_id"] in proj_by_id:
+                return db_row["project_id"]
+            if tid in assignments and assignments[tid] in proj_by_id:
+                return assignments[tid]
+            tc = _norm_cwd(cwd)
+            if tc:
+                for rt in roots:
+                    rn = rt["norm"]
+                    if tc == rn or tc.startswith(rn + "\\"):
+                        return rt["project_id"]
+            return None
+
+        pinned_set = set(pinned_ids)
+        threads_slim: List[Dict[str, Any]] = []
+        source_rows = db_threads if db_threads else rpc_by_id
+        for tid, row in source_rows.items():
+            cwd = str(row.get("cwd") or "").replace("\\\\?\\", "")
+            raw_prev = row.get("first_user_message") or row.get("title") or row.get("preview") or row.get("name") or "Untitled"
+            clean_prev = _clean_thread_preview(raw_prev)[:140]
+            pid = resolve_project_id(tid, cwd, row if db_threads else None)
+            src = row.get("source") or "vscode"
+            threads_slim.append({
+                "id": tid,
+                "name": row.get("name"),
+                "preview": clean_prev or row.get("name") or "Untitled",
+                "cwd": cwd,
+                "updatedAt": row.get("updated_at") or row.get("updatedAt") or 0,
+                "createdAt": row.get("created_at") or row.get("createdAt") or 0,
+                "source": src,
+                "status": {"type": "active" if tid in watcher.active_threads else "idle"},
+                "tokensUsed": row.get("tokens_used") or row.get("tokensUsed") or 0,
+                "model": row.get("model"),
+                "projectId": pid,
+                "projectName": proj_by_id[pid]["name"] if pid and pid in proj_by_id else None,
+                "isPinned": tid in pinned_set,
+                "forkedFromId": row.get("forkedFromId") or (src == "appServer"),
+            })
+
+        threads_slim.sort(key=lambda x: x["updatedAt"] or 0, reverse=True)
+        workspaces: List[str] = []
+        seen_ws = set()
+        for p in projects:
+            for rp in p.get("roots", []):
+                if rp not in seen_ws:
+                    seen_ws.add(rp)
+                    workspaces.append(rp)
+        for t in threads_slim:
+            cwd = t.get("cwd")
+            if cwd and cwd not in seen_ws:
+                seen_ws.add(cwd)
+                workspaces.append(cwd)
+
+        base_payload = {
+            "threads": threads_slim,
+            "projects": projects,
+            "pinnedIds": pinned_ids,
+            "workspaces": workspaces,
+        }
+        _FAST_CACHE["threads_base"] = {"sig": db_sig, "val": base_payload}
+
+    if not search:
+        return base_payload
+    filtered = [
+        t for t in base_payload["threads"]
+        if search in f"{t.get('name') or ''} {t.get('preview') or ''} {t.get('cwd') or ''} {t.get('projectName') or ''}".lower()
+    ]
+    return {
+        "threads": filtered,
+        "projects": base_payload["projects"],
+        "pinnedIds": base_payload["pinnedIds"],
+        "workspaces": base_payload["workspaces"],
+    }
+
+
+@app.get("/api/capabilities")
+async def api_capabilities(request: Request):
+    require_auth(request)
+    cwd = request.query_params.get("cwd") or None
+    key = f"cap:{cwd or ''}"
+    c = _FAST_CACHE.get(key)
+    if c:
+        if time.monotonic() - c["ts"] > 25.0:
+            asyncio.create_task(_refresh_capabilities_cache(cwd))
+        return c["val"]
+    # Fallback to global cache immediately if present while cwd refreshes in background
+    g = _FAST_CACHE.get("cap:")
+    if g and cwd:
+        asyncio.create_task(_refresh_capabilities_cache(cwd))
+        return g["val"]
+    return await _refresh_capabilities_cache(cwd)
+
+
+@app.get("/api/files")
+async def api_files(request: Request):
+    require_auth(request)
+    cwd = request.query_params.get("cwd") or str(Path.home())
+    q = (request.query_params.get("q") or "").strip()
+    if q:
+        try:
+            res = await bridge.request("fuzzyFileSearch", {"query": q, "roots": [cwd]}, timeout=8.0)
+            files = res.get("files") or res.get("data") or []
+            return {"files": files[:60], "cwd": cwd}
+        except Exception:
+            pass
+    items: List[Dict[str, Any]] = []
+    skip = {".git", "node_modules", "__pycache__", ".next", ".venv", "venv", "dist", "build"}
+    try:
+        base = Path(cwd)
+        if base.exists() and base.is_dir():
+            for entry in sorted(base.iterdir(), key=lambda p: (not p.is_dir(), p.name.lower())):
+                if entry.name in skip:
+                    continue
+                items.append({
+                    "name": entry.name,
+                    "path": str(entry),
+                    "isDir": entry.is_dir(),
+                })
+                if len(items) >= 80:
+                    break
+    except Exception:
+        pass
+    return {"files": items, "cwd": cwd}
+
+
+@app.get("/api/file-content")
+async def api_file_content(request: Request):
+    require_auth(request)
+    p_str = request.query_params.get("path", "").strip()
+    cwd = request.query_params.get("cwd", "").strip()
+    if p_str.startswith("file:///"):
+        p_str = urllib.parse.unquote(p_str[8:])
+    p = Path(p_str)
+    if (not p.is_absolute() or not p.exists()) and cwd:
+        cand = Path(cwd.replace("\\\\?\\", "")) / p_str.lstrip("/\\")
+        if cand.exists():
+            p = cand
+    if not p.exists() or not p.is_file():
+        raise HTTPException(status_code=404, detail=f"File not found: {p_str}")
+    if p.stat().st_size > 256_000:
+        content = p.read_text(encoding="utf-8", errors="replace")[:64_000] + "\n\n...(truncated at 64 KB)..."
+    else:
+        content = p.read_text(encoding="utf-8", errors="replace")
+    return {"path": str(p), "name": p.name, "content": content}
+
+
+@app.post("/api/upload")
+async def api_upload(request: Request):
+    require_auth(request)
+    body = await request.json()
+    fname = os.path.basename(body.get("filename") or "upload.png")
+    data_b64 = body.get("dataBase64") or ""
+    if "," in data_b64:
+        data_b64 = data_b64.split(",", 1)[1]
+    raw = base64.b64decode(data_b64)
+    up_dir = APP_DIR / "uploads"
+    up_dir.mkdir(parents=True, exist_ok=True)
+    ext = Path(fname).suffix or ".png"
+    out_path = up_dir / f"{uuid.uuid4().hex[:12]}{ext}"
+    out_path.write_bytes(raw)
+    return {"ok": True, "path": str(out_path), "name": fname}
+
+
+@app.get("/api/threads/{thread_id}")
+async def api_thread_read(thread_id: str, request: Request):
+    require_auth(request)
+    ckey = f"thread:{thread_id}"
+    cached = _FAST_CACHE.get(ckey)
+    w_path = (watcher.watched_threads.get(thread_id) or {}).get("path")
+    if cached and w_path and cached.get("sig") == _stat_sig(Path(w_path)):
+        return cached["val"]
+    res = await bridge.request("thread/read", {"threadId": thread_id, "includeTurns": True})
+    thread = res.get("thread", {})
+    rpath = thread.get("path") or w_path
+    if rpath:
+        watcher.watch(thread_id, rpath)
+        _FAST_CACHE[ckey] = {"sig": _stat_sig(Path(rpath)), "val": {"thread": thread}}
+    return {"thread": thread}
+
+
+@app.post("/api/threads/new")
+async def api_thread_new(request: Request):
+    require_auth(request)
+    body = await request.json()
+    cwd = body.get("cwd") or str(Path.home())
+    model = body.get("model") or None
+    approval_policy = body.get("approvalPolicy") or "never"
+    params: Dict[str, Any] = {
+        "cwd": cwd,
+        "approvalPolicy": approval_policy,
+        "sandbox": "danger-full-access" if approval_policy == "never" else "workspace-write",
+        "sessionStartSource": "startup",
+    }
+    if model:
+        params["model"] = model
+    res = await bridge.request("thread/start", params)
+    thread = res.get("thread", {})
+    if thread.get("path"):
+        watcher.watch(thread["id"], thread["path"])
+    return res
+
+
+async def _ensure_writable_thread(
+    thread_id: str,
+    approval_policy: Optional[str] = None,
+    model: Optional[str] = None,
+) -> tuple[str, Optional[Dict[str, Any]]]:
+    """Ensure thread is loaded & writable in our app-server, or auto-fork if Desktop holds the lock."""
+    try:
+        loaded = await bridge.request("thread/loaded/list", {}, timeout=5.0)
+        if thread_id in (loaded or {}).get("data", []):
+            return thread_id, None
+    except Exception:
+        pass
+
+    resume_params: Dict[str, Any] = {"threadId": thread_id}
+    if approval_policy:
+        resume_params["approvalPolicy"] = approval_policy
+        resume_params["sandbox"] = "danger-full-access" if approval_policy == "never" else "workspace-write"
+    if model:
+        resume_params["model"] = model
+    try:
+        resumed = await bridge.request("thread/resume", resume_params, timeout=30.0)
+        thread_obj = resumed.get("thread", {})
+        if thread_obj.get("path"):
+            watcher.watch(thread_id, thread_obj["path"])
+        return thread_id, None
+    except RuntimeError as e:
+        if "active writer" not in str(e).lower():
+            raise
+        fork_params: Dict[str, Any] = {"threadId": thread_id}
+        if approval_policy:
+            fork_params["approvalPolicy"] = approval_policy
+            fork_params["sandbox"] = "danger-full-access" if approval_policy == "never" else "workspace-write"
+        if model:
+            fork_params["model"] = model
+        forked = await bridge.request("thread/fork", fork_params, timeout=30.0)
+        forked_thread = forked.get("thread", {})
+        active_tid = forked_thread.get("id") or thread_id
+        if forked_thread.get("path"):
+            watcher.watch(active_tid, forked_thread["path"])
+        await bridge.broadcast({
+            "type": "thread_forked_live",
+            "originalThreadId": thread_id,
+            "thread": forked_thread,
+        })
+        return active_tid, forked_thread
+
+
+@app.post("/api/threads/{thread_id}/send")
+async def api_thread_send(thread_id: str, request: Request):
+    require_auth(request)
+    body = await request.json()
+    text = (body.get("text") or "").strip()
+    attachments = body.get("attachments") or []
+    plan_mode = bool(body.get("planMode"))
+    if not text and not attachments:
+        raise HTTPException(status_code=400, detail="Message text cannot be empty")
+    model = body.get("model") or None
+    effort = body.get("effort") or None
+    approval_policy = body.get("approvalPolicy") or "never"
+    steer_turn_id = body.get("activeTurnId") or None
+
+    user_input: List[Dict[str, Any]] = []
+    if plan_mode and text:
+        text = "[PLAN MODE — Analyze and present a clear implementation plan before making edits.]\n\n" + text
+    if text:
+        user_input.append({"type": "text", "text": text, "text_elements": []})
+    for att in attachments:
+        atype = att.get("type")
+        if atype == "localImage" and att.get("path"):
+            user_input.append({"type": "localImage", "path": att["path"]})
+        elif atype == "skill" and att.get("name") and att.get("path"):
+            user_input.append({"type": "skill", "name": att["name"], "path": att["path"]})
+        elif atype == "mention" and att.get("name") and att.get("path"):
+            user_input.append({"type": "mention", "name": att["name"], "path": att["path"]})
+
+    active_tid, forked_thread = await _ensure_writable_thread(thread_id, approval_policy, model)
+    if forked_thread:
+        steer_turn_id = None
+
+    if steer_turn_id and steer_turn_id not in ("pending", "desktop-live", "review-live"):
+        try:
+            steer_res = await bridge.request(
+                "turn/steer",
+                {"threadId": active_tid, "expectedTurnId": steer_turn_id, "input": user_input},
+                timeout=20.0,
+            )
+            return {"mode": "steer", **steer_res}
+        except Exception:
+            pass
+
+    turn_params: Dict[str, Any] = {
+        "threadId": active_tid,
+        "input": user_input,
+        "approvalPolicy": approval_policy,
+    }
+    if model:
+        turn_params["model"] = model
+    if effort:
+        turn_params["effort"] = effort
+    turn_res = await bridge.request("turn/start", turn_params, timeout=30.0)
+    resp: Dict[str, Any] = {"mode": "forked_start" if forked_thread else "start", **turn_res}
+    if forked_thread:
+        resp["forkedThread"] = forked_thread
+        resp["originalThreadId"] = thread_id
+    return resp
+
+
+@app.post("/api/threads/{thread_id}/fork")
+async def api_thread_fork(thread_id: str, request: Request):
+    require_auth(request)
+    body = await request.json() if request.headers.get("content-length", "0") != "0" else {}
+    params: Dict[str, Any] = {"threadId": thread_id}
+    if body.get("approvalPolicy"):
+        params["approvalPolicy"] = body["approvalPolicy"]
+    res = await bridge.request("thread/fork", params, timeout=20.0)
+    th = res.get("thread", {})
+    if th.get("path"):
+        watcher.watch(th["id"], th["path"])
+    return res
+
+
+@app.post("/api/threads/{thread_id}/rename")
+async def api_thread_rename(thread_id: str, request: Request):
+    require_auth(request)
+    body = await request.json()
+    name = (body.get("name") or "").strip()
+    if not name:
+        raise HTTPException(status_code=400, detail="Name required")
+    res = await bridge.request("thread/name/set", {"threadId": thread_id, "name": name}, timeout=10.0)
+    _FAST_CACHE.pop("threads_base", None)
+    await hub.broadcast({"type": "threads_changed"})
+    return {"ok": True, "result": res}
+
+
+@app.post("/api/threads/{thread_id}/archive")
+async def api_thread_archive(thread_id: str, request: Request):
+    require_auth(request)
+    res = await bridge.request("thread/archive", {"threadId": thread_id}, timeout=10.0)
+    _FAST_CACHE.pop("threads_base", None)
+    await hub.broadcast({"type": "threads_changed"})
+    return {"ok": True, "result": res}
+
+
+@app.post("/api/threads/{thread_id}/delete")
+async def api_thread_delete(thread_id: str, request: Request):
+    require_auth(request)
+    res = await bridge.request("thread/delete", {"threadId": thread_id}, timeout=15.0)
+    _FAST_CACHE.pop("threads_base", None)
+    await hub.broadcast({"type": "threads_changed"})
+    return {"ok": True, "result": res}
+
+
+@app.post("/api/threads/{thread_id}/pin")
+async def api_thread_pin(thread_id: str, request: Request):
+    require_auth(request)
+    body = await request.json() if request.headers.get("content-length", "0") != "0" else {}
+    sidebar = _read_codex_desktop_sidebar_state()
+    currently_pinned = thread_id in sidebar["pinnedIds"]
+    target_pinned = body.get("pinned") if "pinned" in body else (not currently_pinned)
+    pins = list(AUTH_STATE.get("pinnedIds") or [])
+    unpins = list(AUTH_STATE.get("unpinnedIds") or [])
+    if target_pinned:
+        if thread_id in unpins:
+            unpins.remove(thread_id)
+        if thread_id not in pins:
+            pins.insert(0, thread_id)
+    else:
+        if thread_id in pins:
+            pins.remove(thread_id)
+        if thread_id not in unpins:
+            unpins.append(thread_id)
+    AUTH_STATE["pinnedIds"] = pins
+    AUTH_STATE["unpinnedIds"] = unpins
+    CONFIG_STATE_FILE.write_text(json.dumps(AUTH_STATE, indent=2), encoding="utf-8")
+    _FAST_CACHE.pop("threads_base", None)
+    updated = _read_codex_desktop_sidebar_state()
+    await hub.broadcast({"type": "threads_changed"})
+    return {"ok": True, "pinned": target_pinned, "pinnedIds": updated["pinnedIds"]}
+
+
+@app.post("/api/threads/{thread_id}/open-app")
+async def api_thread_open_app(thread_id: str, request: Request):
+    require_auth(request)
+    body = await request.json() if request.headers.get("content-length", "0") != "0" else {}
+    cwd = str(body.get("cwd") or "").strip()
+    if not cwd:
+        db_row = _read_codex_desktop_sidebar_state()["dbThreads"].get(thread_id, {})
+        cwd = str(db_row.get("cwd") or "").strip()
+    if not cwd or not Path(cwd).exists():
+        raise HTTPException(status_code=404, detail="Workspace path not found")
+    target = Path(cwd)
+    launched = "explorer"
+    for cmd in ("code", "cursor", "antigravity"):
+        exe = shutil.which(cmd)
+        if exe:
+            subprocess.Popen([exe, str(target)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            launched = cmd
+            break
+    else:
+        os.startfile(str(target))
+    return {"ok": True, "launched": launched, "cwd": str(target)}
+
+
+@app.post("/api/projects")
+async def api_project_create(request: Request):
+    require_auth(request)
+    body = await request.json()
+    name = str(body.get("name") or "").strip()
+    roots = [str(r).strip() for r in (body.get("roots") or []) if str(r).strip()]
+    if not name and roots:
+        name = Path(roots[0]).name or roots[0]
+    if not name:
+        raise HTTPException(status_code=400, detail="Project name required")
+    db_path = CODEX_HOME / "state_5.sqlite"
+    if not db_path.exists():
+        raise HTTPException(status_code=404, detail="Codex SQLite database not found")
+    import uuid
+    pid = str(uuid.uuid4())
+    now_ms = int(time.time() * 1000)
+    conn = sqlite3.connect(str(db_path), timeout=3.0)
+    try:
+        cur = conn.cursor()
+        max_pos = cur.execute("SELECT COALESCE(MAX(position), -1) FROM projects").fetchone()[0]
+        cur.execute(
+            "INSERT INTO projects (id, name, metadata, position, created_at_ms, updated_at_ms) VALUES (?, ?, '{}', ?, ?, ?)",
+            (pid, name, int(max_pos) + 1, now_ms, now_ms),
+        )
+        for idx, rp in enumerate(roots):
+            cur.execute("INSERT INTO project_roots (project_id, position, path) VALUES (?, ?, ?)", (pid, idx, rp))
+        conn.commit()
+    finally:
+        conn.close()
+    _FAST_CACHE.pop("threads_base", None)
+    await hub.broadcast({"type": "threads_changed"})
+    return {"ok": True, "id": pid, "name": name, "roots": roots}
+
+
+@app.post("/api/projects/{project_id}")
+async def api_project_update(project_id: str, request: Request):
+    require_auth(request)
+    body = await request.json()
+    name = str(body.get("name") or "").strip()
+    roots = [str(r).strip() for r in (body.get("roots") or []) if str(r).strip()]
+    if not name:
+        raise HTTPException(status_code=400, detail="Project name required")
+    db_path = CODEX_HOME / "state_5.sqlite"
+    if not db_path.exists():
+        raise HTTPException(status_code=404, detail="Codex SQLite database not found")
+    now_ms = int(time.time() * 1000)
+    conn = sqlite3.connect(str(db_path), timeout=3.0)
+    try:
+        cur = conn.cursor()
+        row = cur.execute("SELECT id FROM projects WHERE id = ?", (project_id,)).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="Project not found")
+        cur.execute("UPDATE projects SET name = ?, updated_at_ms = ? WHERE id = ?", (name, now_ms, project_id))
+        cur.execute("DELETE FROM project_roots WHERE project_id = ?", (project_id,))
+        for idx, rp in enumerate(roots):
+            cur.execute("INSERT INTO project_roots (project_id, position, path) VALUES (?, ?, ?)", (project_id, idx, rp))
+        conn.commit()
+    finally:
+        conn.close()
+    _FAST_CACHE.pop("threads_base", None)
+    await hub.broadcast({"type": "threads_changed"})
+    return {"ok": True, "id": project_id, "name": name, "roots": roots}
+
+
+@app.post("/api/projects/{project_id}/delete")
+async def api_project_delete(project_id: str, request: Request):
+    require_auth(request)
+    db_path = CODEX_HOME / "state_5.sqlite"
+    if not db_path.exists():
+        raise HTTPException(status_code=404, detail="Codex SQLite database not found")
+    conn = sqlite3.connect(str(db_path), timeout=3.0)
+    try:
+        cur = conn.cursor()
+        cur.execute("UPDATE threads SET project_id = NULL WHERE project_id = ?", (project_id,))
+        cur.execute("DELETE FROM project_roots WHERE project_id = ?", (project_id,))
+        cur.execute("DELETE FROM projects WHERE id = ?", (project_id,))
+        conn.commit()
+    finally:
+        conn.close()
+    _FAST_CACHE.pop("threads_base", None)
+    await hub.broadcast({"type": "threads_changed"})
+    return {"ok": True}
+
+
+@app.get("/api/threads/{thread_id}/status")
+async def api_thread_status(thread_id: str, request: Request):
+    require_auth(request)
+    tr = await bridge.request("thread/read", {"threadId": thread_id, "includeTurns": False}, timeout=10.0)
+    th = tr.get("thread", {})
+    db_row = _read_codex_desktop_sidebar_state()["dbThreads"].get(thread_id, {})
+    rate_limits = None
+    try:
+        rate_limits = await bridge.request("account/rateLimits/read", {}, timeout=5.0)
+    except Exception:
+        pass
+    cfg = {}
+    try:
+        cfg_res = await bridge.request("config/read", {}, timeout=5.0)
+        cfg = cfg_res.get("config", {})
+    except Exception:
+        pass
+    return {
+        "threadId": thread_id,
+        "name": th.get("name") or db_row.get("name"),
+        "cwd": th.get("cwd") or db_row.get("cwd"),
+        "model": th.get("model") or db_row.get("model") or cfg.get("model"),
+        "effort": cfg.get("model_reasoning_effort"),
+        "tokensUsed": db_row.get("tokens_used") or 0,
+        "rateLimits": rate_limits,
+        "proxy": check_proxy_health(),
+    }
+
+
+@app.post("/api/threads/{thread_id}/revert")
+async def api_thread_revert(thread_id: str, request: Request):
+    require_auth(request)
+    body = await request.json()
+    before_turn_id = body.get("beforeTurnId")
+    if not before_turn_id:
+        raise HTTPException(status_code=400, detail="beforeTurnId required")
+    res = await bridge.request("thread/revert", {"threadId": thread_id, "beforeTurnId": before_turn_id}, timeout=20.0)
+    return {"ok": True, "result": res}
+
+
+@app.post("/api/threads/{thread_id}/review")
+async def api_thread_review(thread_id: str, request: Request):
+    require_auth(request)
+    body = await request.json() if request.headers.get("content-length", "0") != "0" else {}
+    target = body.get("target") or {"type": "uncommittedChanges"}
+    active_tid, forked_thread = await _ensure_writable_thread(thread_id)
+    res = await bridge.request("review/start", {"threadId": active_tid, "target": target, "delivery": "inline"}, timeout=30.0)
+    return {"ok": True, "result": res, "forkedThread": forked_thread}
+
+
+def _count_diff_lines(diff_text: str) -> tuple[int, int]:
+    adds = 0
+    dels = 0
+    for ln in (diff_text or "").splitlines():
+        if ln.startswith("+++") or ln.startswith("---") or ln.startswith("@@") or ln.startswith("diff ") or ln.startswith("index "):
+            continue
+        if ln.startswith("+"):
+            adds += 1
+        elif ln.startswith("-"):
+            dels += 1
+    return adds, dels
+
+
+def _run_git(cwd: str, args: List[str], timeout_s: float = 5.0) -> tuple[int, str]:
+    try:
+        r = subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True, timeout=timeout_s, encoding="utf-8", errors="replace")
+        return r.returncode, r.stdout
+    except Exception as e:
+        return 1, str(e)
+
+
+def _split_git_diff_by_file(diff_text: str) -> Dict[str, str]:
+    out: Dict[str, str] = {}
+    if not diff_text:
+        return out
+    cur_file = None
+    buf: List[str] = []
+    for ln in diff_text.splitlines():
+        if ln.startswith("diff --git "):
+            if cur_file is not None:
+                out[cur_file] = "\n".join(buf)
+            buf = [ln]
+            m = re.match(r'^diff --git "?a/(.*?)"? "?b/(.*?)"?$', ln)
+            cur_file = m.group(2) if m else None
+        else:
+            if cur_file is not None:
+                buf.append(ln)
+    if cur_file is not None:
+        out[cur_file] = "\n".join(buf)
+    return out
+
+
+def _compute_git_changes_sync(cwd: str, full: bool) -> Dict[str, Any]:
+    if not cwd or not os.path.isdir(cwd):
+        return {"isGitRepo": False, "branch": None, "files": [], "totalAdd": 0, "totalDel": 0}
+    rc, _ = _run_git(cwd, ["rev-parse", "--is-inside-work-tree"])
+    if rc != 0:
+        return {"isGitRepo": False, "branch": None, "files": [], "totalAdd": 0, "totalDel": 0}
+
+    _, branch = _run_git(cwd, ["branch", "--show-current"])
+    branch = branch.strip() or "HEAD"
+    _, status_out = _run_git(cwd, ["status", "--porcelain=v1", "-uall"])
+
+    ctx_lines = "99999" if full else "4"
+    _, all_unstaged = _run_git(cwd, ["diff", "--no-color", f"-U{ctx_lines}"])
+    _, all_staged = _run_git(cwd, ["diff", "--cached", "--no-color", f"-U{ctx_lines}"])
+    u_map = _split_git_diff_by_file(all_unstaged)
+    s_map = _split_git_diff_by_file(all_staged)
+
+    files_map: Dict[str, Dict[str, Any]] = {}
+    for line in status_out.splitlines():
+        if len(line) < 4:
+            continue
+        xy = line[:2]
+        rel = line[3:].strip()
+        if " -> " in rel:
+            rel = rel.split(" -> ", 1)[1].strip()
+        rel_norm = rel.strip('"').replace("\\", "/")
+        abs_path = os.path.normpath(os.path.join(cwd, rel_norm))
+        info = {
+            "relPath": rel_norm,
+            "path": abs_path,
+            "xy": xy,
+            "staged": xy[0] not in (" ", "?"),
+            "unstaged": xy[1] != " ",
+            "untracked": xy == "??",
+            "add": 0,
+            "del": 0,
+            "diff": "",
+        }
+        if info["untracked"]:
+            p = Path(abs_path)
+            if p.exists() and p.is_file() and p.stat().st_size <= 250000:
+                try:
+                    lines = p.read_text(encoding="utf-8", errors="replace").splitlines()
+                    preview = "\n".join(f"+{ln}" for ln in lines[:400])
+                    info["diff"] = f"@@ -0,0 +1,{len(lines)} @@\n{preview}"
+                    info["add"] = len(lines)
+                except Exception:
+                    pass
+        else:
+            combined = "\n".join([x for x in (s_map.get(rel_norm, ""), u_map.get(rel_norm, "")) if x])
+            info["diff"] = combined
+            a, d = _count_diff_lines(combined)
+            info["add"] = a
+            info["del"] = d
+        files_map[rel_norm] = info
+
+    files = sorted(files_map.values(), key=lambda x: x["relPath"])
+    return {
+        "isGitRepo": True,
+        "cwd": cwd,
+        "branch": branch,
+        "files": files,
+        "totalAdd": sum(f["add"] for f in files),
+        "totalDel": sum(f["del"] for f in files),
+    }
+
+
+@app.get("/api/threads/{thread_id}/changes")
+async def api_thread_changes(thread_id: str, request: Request):
+    require_auth(request)
+    full = request.query_params.get("full") == "1"
+    # Fast SQLite cwd lookup avoids thread/read RPC roundtrip
+    cwd = ""
+    cached_threads = (_FAST_CACHE.get("threads_base") or {}).get("val", {}).get("threads", [])
+    for t in cached_threads:
+        if t.get("id") == thread_id and t.get("cwd"):
+            cwd = t["cwd"]
+            break
+    if not cwd:
+        tr = await bridge.request("thread/read", {"threadId": thread_id, "includeTurns": False}, timeout=5.0)
+        cwd = str(tr.get("thread", {}).get("cwd") or "").replace("\\\\?\\", "").strip()
+    return await asyncio.to_thread(_compute_git_changes_sync, cwd, full)
+
+
+@app.post("/api/threads/{thread_id}/git-action")
+async def api_thread_git_action(thread_id: str, request: Request):
+    require_auth(request)
+    body = await request.json()
+    action = body.get("action")
+    rel_path = (body.get("relPath") or "").replace("\\", "/").lstrip("/")
+    tr = await bridge.request("thread/read", {"threadId": thread_id, "includeTurns": False}, timeout=8.0)
+    cwd = str(tr.get("thread", {}).get("cwd") or "").replace("\\\\?\\", "").strip()
+    if not cwd or not os.path.isdir(cwd):
+        raise HTTPException(status_code=400, detail="Invalid workspace")
+
+    if rel_path:
+        target = (Path(cwd) / rel_path).resolve()
+        if Path(cwd).resolve() not in target.parents and target != Path(cwd).resolve():
+            raise HTTPException(status_code=403, detail="Path escapes workspace")
+
+    if action == "stage" and rel_path:
+        rc, out = _run_git(cwd, ["add", "--", rel_path])
+    elif action == "unstage" and rel_path:
+        rc, out = _run_git(cwd, ["reset", "HEAD", "--", rel_path])
+    elif action == "revert" and rel_path:
+        _run_git(cwd, ["reset", "HEAD", "--", rel_path])
+        rc, out = _run_git(cwd, ["checkout", "--", rel_path])
+    elif action == "stageAll":
+        rc, out = _run_git(cwd, ["add", "-A"])
+    elif action == "unstageAll":
+        rc, out = _run_git(cwd, ["reset"])
+    elif action == "commit":
+        msg = (body.get("message") or "Update via Codex Remote").strip()
+        rc, out = _run_git(cwd, ["commit", "-m", msg])
+    else:
+        raise HTTPException(status_code=400, detail="Unknown git action")
+    return {"ok": rc == 0, "output": out}
+
+
+@app.get("/api/threads/{thread_id}/subagents")
+async def api_thread_subagents(thread_id: str, request: Request):
+    require_auth(request)
+    db_path = CODEX_HOME / "state_5.sqlite"
+    rows: List[Dict[str, Any]] = []
+    if db_path.exists():
+        try:
+            conn = sqlite3.connect(f"file:{db_path.as_posix()}?mode=ro", uri=True, timeout=2.0)
+            conn.row_factory = sqlite3.Row
+            cur = conn.cursor()
+            sql_rows = cur.execute(
+                "SELECT id, title, name, cwd, source, tokens_used, created_at, updated_at, created_at_ms, updated_at_ms, model, reasoning_effort "
+                "FROM threads WHERE archived = 0 AND source LIKE ? ORDER BY updated_at DESC",
+                (f"%{thread_id}%",),
+            ).fetchall()
+            for r in sql_rows:
+                if r["id"] == thread_id:
+                    continue
+                src = {}
+                try:
+                    src = json.loads(r["source"] or "{}").get("subagent", {}).get("thread_spawn", {})
+                except Exception:
+                    pass
+                c_ms = r["created_at_ms"] or ((r["created_at"] or 0) * 1000)
+                u_ms = r["updated_at_ms"] or ((r["updated_at"] or 0) * 1000)
+                rows.append({
+                    "id": r["id"],
+                    "agentPath": src.get("agent_path") or "/root/subagent",
+                    "nickname": src.get("agent_nickname"),
+                    "role": src.get("agent_role"),
+                    "model": r["model"],
+                    "effort": r["reasoning_effort"],
+                    "tokensUsed": r["tokens_used"] or 0,
+                    "createdAt": r["created_at"] or 0,
+                    "updatedAt": r["updated_at"] or 0,
+                    "createdAtMs": c_ms,
+                    "updatedAtMs": u_ms,
+                    "durationMs": max(0, u_ms - c_ms),
+                    "live": r["id"] in watcher.active_threads,
+                })
+            conn.close()
+        except Exception:
+            pass
+    return {"subagents": rows}
+
+
+@app.get("/api/settings")
+async def api_settings_get(request: Request):
+    require_auth(request)
+    c = _FAST_CACHE.get("settings")
+    if c:
+        age = time.monotonic() - c["ts"]
+        if not c["val"].get("mcps") and age > 2.0:
+            return await _refresh_settings_cache()
+        if age > 20.0:
+            asyncio.create_task(_refresh_settings_cache())
+        return c["val"]
+    return await _refresh_settings_cache()
+
+
+@app.post("/api/settings")
+async def api_settings_post(request: Request):
+    require_auth(request)
+    body = await request.json()
+    kind = body.get("type")
+    if kind == "config":
+        res = await bridge.request("config/value/write", {
+            "keyPath": body["keyPath"],
+            "value": body["value"],
+            "mergeStrategy": "upsert",
+        }, timeout=10.0)
+        _FAST_CACHE.pop("models", None)
+        asyncio.create_task(_refresh_settings_cache())
+        await bridge.broadcast({"type": "settings_changed"})
+        return {"ok": True, "result": res}
+    if kind == "feature":
+        res = await bridge.request("experimentalFeature/enablement/set", {
+            "enablement": {body["name"]: bool(body["enabled"])}
+        }, timeout=10.0)
+        asyncio.create_task(_refresh_settings_cache())
+        await bridge.broadcast({"type": "settings_changed"})
+        return {"ok": True, "result": res}
+    if kind == "skill":
+        params = {"enabled": bool(body["enabled"])}
+        if body.get("path"):
+            params["path"] = body["path"]
+        elif body.get("name"):
+            params["name"] = body["name"]
+        res = await bridge.request("skills/config/write", params, timeout=10.0)
+        _FAST_CACHE.pop("cap:", None)
+        asyncio.create_task(_refresh_settings_cache())
+        await bridge.broadcast({"type": "settings_changed"})
+        return {"ok": True, "result": res}
+    if kind == "reloadMcp":
+        res = await bridge.request("config/mcpServer/reload", {}, timeout=15.0)
+        _FAST_CACHE.pop("cap:", None)
+        asyncio.create_task(_refresh_settings_cache())
+        await bridge.broadcast({"type": "settings_changed"})
+        return {"ok": True, "result": res}
+    if kind == "unarchive":
+        res = await bridge.request("thread/unarchive", {"threadId": body["threadId"]}, timeout=10.0)
+        _FAST_CACHE.pop("threads_base", None)
+        asyncio.create_task(_refresh_settings_cache())
+        await bridge.broadcast({"type": "threads_changed"})
+        return {"ok": True, "result": res}
+    raise HTTPException(status_code=400, detail="Unsupported settings update")
+
+
+@app.get("/api/threads/{thread_id}/goal")
+async def api_thread_goal_get(thread_id: str, request: Request):
+    require_auth(request)
+    res = await bridge.request("thread/goal/get", {"threadId": thread_id}, timeout=10.0)
+    return res
+
+
+@app.post("/api/threads/{thread_id}/goal")
+async def api_thread_goal_set(thread_id: str, request: Request):
+    require_auth(request)
+    body = await request.json()
+    objective = (body.get("objective") or "").strip()
+    if not objective or body.get("clear"):
+        res = await bridge.request("thread/goal/clear", {"threadId": thread_id}, timeout=10.0)
+        return {"ok": True, "cleared": True, "result": res}
+    res = await bridge.request("thread/goal/set", {"threadId": thread_id, "objective": objective, "origin": "user", "status": "active"}, timeout=10.0)
+    return {"ok": True, "result": res}
+
+
+@app.post("/api/threads/{thread_id}/shell")
+async def api_thread_shell(thread_id: str, request: Request):
+    require_auth(request)
+    body = await request.json()
+    cmd = (body.get("command") or "").strip()
+    if not cmd:
+        raise HTTPException(status_code=400, detail="Command required")
+    active_tid, forked_thread = await _ensure_writable_thread(thread_id)
+    res = await bridge.request("thread/shellCommand", {"threadId": active_tid, "command": cmd, "timeoutMs": 60000}, timeout=65.0)
+    return {"ok": True, "result": res, "forkedThread": forked_thread}
+
+
+@app.post("/api/threads/{thread_id}/interrupt")
+async def api_thread_interrupt(thread_id: str, request: Request):
+    require_auth(request)
+    body = await request.json()
+    turn_id = body.get("turnId")
+    if turn_id in ("pending", "desktop-live", "review-live", ""):
+        turn_id = None
+    if not turn_id:
+        tr = await bridge.request("thread/read", {"threadId": thread_id, "includeTurns": True})
+        turns = tr.get("thread", {}).get("turns", [])
+        for t in reversed(turns):
+            if t.get("status") == "inProgress":
+                turn_id = t.get("id")
+                break
+    if not turn_id:
+        return {"ok": False, "detail": "No active turn to interrupt"}
+    res = await bridge.request("turn/interrupt", {"threadId": thread_id, "turnId": turn_id})
+    return {"ok": True, "result": res}
+
+
+@app.post("/api/threads/{thread_id}/compact")
+async def api_thread_compact(thread_id: str, request: Request):
+    require_auth(request)
+    active_tid, forked_thread = await _ensure_writable_thread(thread_id)
+    res = await bridge.request("thread/compact/start", {"threadId": active_tid}, timeout=30.0)
+    return {"ok": True, "result": res, "forkedThread": forked_thread}
+
+
+@app.post("/api/approvals/{request_id}")
+async def api_approval_respond(request_id: str, request: Request):
+    require_auth(request)
+    body = await request.json()
+    decision = body.get("decision", "accept")
+    await bridge.respond_approval(request_id, {"decision": decision})
+    return {"ok": True}
+
+
+@app.websocket("/ws")
+async def websocket_endpoint(websocket: WebSocket):
+    host = websocket.client.host if websocket.client else None
+    token = websocket.query_params.get("token") or websocket.cookies.get("codex_remote_token")
+    if not (is_authorized(token) or is_localhost_request(host)):
+        await websocket.close(code=4401)
+        return
+    await websocket.accept()
+    bridge.ws_clients.add(websocket)
+    try:
+        await websocket.send_text(json.dumps({
+            "type": "hello",
+            "appServerOnline": bool(bridge.initialized and bridge.proc and bridge.proc.returncode is None),
+            "pendingApprovals": list(bridge.pending_approvals.values()),
+            "activeThreads": dict(watcher.active_threads),
+        }))
+        while True:
+            msg = await websocket.receive_text()
+            try:
+                data = json.loads(msg)
+                if data.get("type") == "watch" and data.get("threadId"):
+                    tr = await bridge.request("thread/read", {"threadId": data["threadId"], "includeTurns": False})
+                    p = tr.get("thread", {}).get("path")
+                    if p:
+                        watcher.watch(data["threadId"], p)
+                elif data.get("type") == "ping":
+                    await websocket.send_text(json.dumps({"type": "pong"}))
+            except Exception:
+                pass
+    except WebSocketDisconnect:
+        pass
+    finally:
+        bridge.ws_clients.discard(websocket)
+
+
+@app.get("/api/local-image")
+async def api_local_image(request: Request):
+    require_auth(request)
+    raw = request.query_params.get("path", "").strip()
+    if raw.startswith("file:///"):
+        raw = urllib.parse.unquote(raw[8:])
+    p = Path(raw)
+    if not p.exists() or not p.is_file():
+        raise HTTPException(status_code=404, detail="Image not found")
+    if p.suffix.lower() not in (".png", ".jpg", ".jpeg", ".webp", ".gif", ".svg"):
+        raise HTTPException(status_code=403, detail="Unsupported image extension")
+    return FileResponse(str(p))
+
+
+@app.get("/api/qr")
+async def api_qr(request: Request):
+    require_auth(request)
+    text = request.query_params.get("text") or f"http://{get_lan_ip()}:{DEFAULT_PORT}/?pair={make_session_token(AUTH_STATE['pin'])}"
+    qr = qrcode.QRCode(border=2, box_size=10)
+    qr.add_data(text)
+    qr.make(fit=True)
+    matrix = qr.get_matrix()
+    n = len(matrix)
+    rects = []
+    for r, row in enumerate(matrix):
+        for c, val in enumerate(row):
+            if val:
+                rects.append(f'<rect x="{c}" y="{r}" width="1" height="1"/>')
+    svg = f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {n} {n}" shape-rendering="crispEdges"><rect width="{n}" height="{n}" fill="#ffffff"/><g fill="#0b0d13">{"".join(rects)}</g></svg>'
+    return Response(content=svg, media_type="image/svg+xml")
+
+
+app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
+
+
+@app.get("/")
+async def root():
+    return FileResponse(
+        str(STATIC_DIR / "index.html"),
+        headers={"Cache-Control": "no-store, no-cache, must-revalidate", "Pragma": "no-cache"},
+    )
+
+
+@app.get("/manifest.json")
+async def manifest():
+    return FileResponse(str(STATIC_DIR / "manifest.json"))
+
+
+if __name__ == "__main__":
+    if "--tunnel" in sys.argv:
+        os.environ["CODEX_REMOTE_TUNNEL"] = "1"
+    STATIC_DIR.mkdir(parents=True, exist_ok=True)
+    port = DEFAULT_PORT
+    print(f"============================================================")
+    print(f"  CODEX REMOTE CONTROL SERVER")
+    print(f"  Local URL : http://127.0.0.1:{port}")
+    print(f"  Wi-Fi URL : http://{get_lan_ip()}:{port}")
+    print(f"  Phone PIN : {AUTH_STATE['pin']}")
+    print(f"============================================================")
+    uvicorn.run(app, host="0.0.0.0", port=port, log_level="warning")
