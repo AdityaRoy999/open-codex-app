@@ -17,11 +17,11 @@
       "category": "developer",
       "versions": [
         {
-          "version": "1.0.1",
-          "date": "2026-12-07T19:01:57Z",
+          "version": "1.0.2",
+          "date": "2026-12-07T19:50:23Z",
           "localizedDescription": "Image attachment previews and retries, a compact mobile Actions menu, responsive conversation disclosures, improved stream recovery, and native host settings without the floating overlay.",
-          "downloadURL": "https://github.com/AdityaRoy999/open-codex-app/releases/download/v1.0.1/CodexRemote.ipa",
-          "size": 72385,
+          "downloadURL": "https://github.com/AdityaRoy999/open-codex-app/releases/download/v1.0.2/CodexRemote.ipa",
+          "size": 84248,
           "minOSVersion": "15.0"
         }
       ],
