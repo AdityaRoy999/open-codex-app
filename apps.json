@@ -17,11 +17,11 @@
       "category": "developer",
       "versions": [
         {
-          "version": "1.0",
-          "date": "2026-12-07T17:19:18Z",
+          "version": "1.0.1",
+          "date": "2026-12-07T19:01:57Z",
           "localizedDescription": "Initial release with native WKWebView, local network permission support, QR code scanner, and SideStore direct install.",
-          "downloadURL": "https://github.com/AdityaRoy999/open-codex-app/releases/download/v1.0.0/CodexRemote.ipa",
-          "size": 71914,
+          "downloadURL": "https://github.com/AdityaRoy999/open-codex-app/releases/download/v1.0.1/CodexRemote.ipa",
+          "size": 72385,
           "minOSVersion": "15.0"
         }
       ],
@@ -29,7 +29,7 @@
         "privacy": {
           "NSCameraUsageDescription": "Scan pairing QR codes from Codex Remote on your PC.",
           "NSLocalNetworkUsageDescription": "Connect directly to Codex Remote running on your local Wi-Fi network.",
-          "NSPhotoLibraryUsageDescription": "Attach images from your Photo Library to Codex prompts."
+          "NSPhotoLibraryUsageDescription": "Attach images and screenshots to Codex prompts."
         }
       }
     }
