@@ -19,7 +19,7 @@
         {
           "version": "1.0.1",
           "date": "2026-12-07T19:01:57Z",
-          "localizedDescription": "Initial release with native WKWebView, local network permission support, QR code scanner, and SideStore direct install.",
+          "localizedDescription": "Image attachment previews and retries, a compact mobile Actions menu, responsive conversation disclosures, improved stream recovery, and native host settings without the floating overlay.",
           "downloadURL": "https://github.com/AdityaRoy999/open-codex-app/releases/download/v1.0.1/CodexRemote.ipa",
           "size": 72385,
           "minOSVersion": "15.0"

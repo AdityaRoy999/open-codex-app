@@ -1,11 +1,14 @@
 import asyncio
 import base64
+import binascii
 import hashlib
 import hmac
+import io
 import json
 import os
 import re
 import secrets
+import shutil
 import socket
 import sqlite3
 import subprocess
@@ -37,6 +40,24 @@ PROXY_PORT = 8899
 _LAN_IP_CACHE: Dict[str, Any] = {"val": "127.0.0.1", "ts": 0.0}
 _PROXY_CACHE: Dict[str, Any] = {"val": {"online": False, "config": None}, "ts": 0.0}
 _FAST_CACHE: Dict[str, Any] = {}
+_REFRESH_TASKS: Dict[str, asyncio.Task] = {}
+
+
+async def _singleflight(key: str, work):
+    """Share overlapping reads/refreshes, even if one HTTP client disconnects."""
+    task = _REFRESH_TASKS.get(key)
+    if task is None or task.done():
+        task = asyncio.create_task(work())
+        _REFRESH_TASKS[key] = task
+
+        def done(completed):
+            if _REFRESH_TASKS.get(key) is completed:
+                _REFRESH_TASKS.pop(key, None)
+            if not completed.cancelled():
+                completed.exception()  # Also consume failures of background refreshes.
+
+        task.add_done_callback(done)
+    return await asyncio.shield(task)
 
 
 def _stat_sig(p: Path) -> tuple[int, int]:
@@ -176,11 +197,14 @@ class CodexAppServerBridge:
         self.pending: Dict[int, asyncio.Future] = {}
         self.pending_approvals: Dict[str, Dict[str, Any]] = {}
         self.ws_clients: Set[WebSocket] = set()
+        self._ws_queues: Dict[WebSocket, asyncio.Queue] = {}
+        self._ws_tasks: Dict[WebSocket, asyncio.Task] = {}
+        self._ws_bytes: Dict[WebSocket, int] = {}
         self.reader_task: Optional[asyncio.Task] = None
         self.stderr_task: Optional[asyncio.Task] = None
         self.lock = asyncio.Lock()
         self.initialized = False
-        self.codex_exe = find_codex_exe()
+        self.codex_exe = "codex"
         self.server_info: Dict[str, Any] = {}
 
     async def start(self):
@@ -188,7 +212,7 @@ class CodexAppServerBridge:
             if self.proc and self.proc.returncode is None and self.initialized:
                 return
             await self._cleanup_proc()
-            self.codex_exe = find_codex_exe()
+            self.codex_exe = await asyncio.to_thread(find_codex_exe)
             self.proc = await asyncio.create_subprocess_exec(
                 self.codex_exe,
                 "app-server",
@@ -214,9 +238,13 @@ class CodexAppServerBridge:
 
     async def _cleanup_proc(self):
         self.initialized = False
+        cancelled = []
         for t in (self.reader_task, self.stderr_task):
             if t and not t.done():
                 t.cancel()
+                cancelled.append(t)
+        if cancelled:
+            await asyncio.gather(*cancelled, return_exceptions=True)
         if self.proc and self.proc.returncode is None:
             try:
                 self.proc.terminate()
@@ -281,6 +309,12 @@ class CodexAppServerBridge:
                         "params": msg.get("params", {}),
                     })
                 elif "method" in msg:
+                    params = msg.get("params") or {}
+                    tid = params.get("threadId") or (params.get("thread") or {}).get("id")
+                    if tid:
+                        _FAST_CACHE.pop(f"thread:{tid}", None)
+                    if msg["method"].startswith(("thread/", "turn/")):
+                        _FAST_CACHE.pop("threads_base", None)
                     await self.broadcast({
                         "type": "rpc_notification",
                         "method": msg["method"],
@@ -292,6 +326,10 @@ class CodexAppServerBridge:
             await self.broadcast({"type": "bridge_error", "message": str(e)})
         finally:
             self.initialized = False
+            for fut in self.pending.values():
+                if not fut.done():
+                    fut.set_exception(RuntimeError("Codex app-server disconnected"))
+            self.pending.clear()
 
     async def _raw_notify(self, method: str, params: Dict[str, Any]):
         if not self.proc or not self.proc.stdin:
@@ -308,10 +346,16 @@ class CodexAppServerBridge:
         loop = asyncio.get_running_loop()
         fut = loop.create_future()
         self.pending[req_id] = fut
-        payload = json.dumps({"jsonrpc": "2.0", "id": req_id, "method": method, "params": params or {}}) + "\n"
-        self.proc.stdin.write(payload.encode("utf-8"))
-        await self.proc.stdin.drain()
-        return await asyncio.wait_for(fut, timeout=timeout)
+        try:
+            async with asyncio.timeout(timeout):
+                payload = json.dumps({"jsonrpc": "2.0", "id": req_id, "method": method, "params": params or {}}) + "\n"
+                self.proc.stdin.write(payload.encode("utf-8"))
+                await self.proc.stdin.drain()
+                return await fut
+        finally:
+            self.pending.pop(req_id, None)
+            if not fut.done():
+                fut.cancel()
 
     async def request(self, method: str, params: Optional[Dict[str, Any]] = None, timeout: float = 30.0) -> Any:
         if not self.initialized or not self.proc or self.proc.returncode is not None:
@@ -329,18 +373,59 @@ class CodexAppServerBridge:
         await self.proc.stdin.drain()
         await self.broadcast({"type": "approval_resolved", "requestId": request_key})
 
-    async def broadcast(self, event: Dict[str, Any]):
-        if not self.ws_clients:
-            return
-        dead: List[WebSocket] = []
-        txt = json.dumps(event, ensure_ascii=False)
-        for ws in list(self.ws_clients):
+    def add_client(self, ws: WebSocket):
+        self.ws_clients.add(ws)
+        self._ws_queues[ws] = asyncio.Queue(maxsize=256)
+        self._ws_bytes[ws] = 0
+        self._ws_tasks[ws] = asyncio.create_task(self._send_loop(ws, self._ws_queues[ws]))
+
+    def remove_client(self, ws: WebSocket):
+        self.ws_clients.discard(ws)
+        self._ws_queues.pop(ws, None)
+        self._ws_bytes.pop(ws, None)
+        task = self._ws_tasks.pop(ws, None)
+        if task and task is not asyncio.current_task():
+            task.cancel()
+
+    async def _send_loop(self, ws: WebSocket, queue: asyncio.Queue):
+        try:
+            while True:
+                txt, size = await queue.get()
+                await asyncio.wait_for(ws.send_text(txt), timeout=5.0)
+                self._ws_bytes[ws] -= size
+        except Exception:
+            pass
+        finally:
+            self.remove_client(ws)
             try:
-                await ws.send_text(txt)
+                await asyncio.wait_for(ws.close(code=1013), timeout=1.0)
             except Exception:
-                dead.append(ws)
-        for ws in dead:
-            self.ws_clients.discard(ws)
+                pass
+
+    def _enqueue(self, ws: WebSocket, txt: str):
+        queue = self._ws_queues.get(ws)
+        if queue is None:
+            return
+        size = len(txt.encode("utf-8"))
+        if queue.full() or self._ws_bytes[ws] + size > 8 * 1024 * 1024:
+            # Reconnect and fetch a snapshot instead of silently losing deltas.
+            self.remove_client(ws)
+            asyncio.create_task(self._close_client(ws))
+            return
+        self._ws_bytes[ws] += size
+        queue.put_nowait((txt, size))
+
+    async def _close_client(self, ws: WebSocket):
+        try:
+            await asyncio.wait_for(ws.close(code=1013), timeout=1.0)
+        except Exception:
+            pass
+
+    async def broadcast(self, event: Dict[str, Any]):
+        if self.ws_clients:
+            txt = json.dumps(event, ensure_ascii=False)
+            for ws in list(self.ws_clients):
+                self._enqueue(ws, txt)
 
 
 class TunnelManager:
@@ -586,6 +671,8 @@ class RolloutWatcher:
 
     async def _loop(self):
         last_db_sig = _threads_db_sig()
+        db_dirty = False
+        last_notice = 0.0
         try:
             while True:
                 await asyncio.sleep(0.05)
@@ -597,6 +684,10 @@ class RolloutWatcher:
                 if cur_db_sig != last_db_sig:
                     last_db_sig = cur_db_sig
                     _FAST_CACHE.pop("threads_base", None)
+                    db_dirty = True
+                if db_dirty and time.monotonic() - last_notice >= 0.75:
+                    db_dirty = False
+                    last_notice = time.monotonic()
                     await self.bridge.broadcast({"type": "threads_changed"})
                 for tid, info in list(self.watched_threads.items()):
                     p = info["path"]
@@ -604,90 +695,106 @@ class RolloutWatcher:
                         size = os.path.getsize(p)
                     except OSError:
                         continue
-                    if size <= info["offset"]:
+                    if size == info["offset"]:
                         continue
                     _FAST_CACHE.pop(f"thread:{tid}", None)
-                    if not self.bridge.ws_clients:
-                        info["offset"] = size
-                        continue
-                    try:
-                        with open(p, "r", encoding="utf-8", errors="replace") as f:
-                            f.seek(info["offset"])
-                            chunk = f.read()
-                            info["offset"] = f.tell()
-                        for line in chunk.splitlines():
-                            line = line.strip()
-                            if not line:
-                                continue
-                            try:
-                                obj = json.loads(line)
-                            except Exception:
-                                continue
-                            otype = obj.get("type")
-                            if otype == "event_msg":
-                                payload = obj.get("payload", {})
-                                pt = payload.get("type")
-                                if pt == "task_started":
-                                    self.active_threads[tid] = "Codex working..."
-                                elif pt in ("task_complete", "turn_aborted"):
-                                    self.active_threads.pop(tid, None)
-                                elif pt == "item_completed":
-                                    raw_it = payload.get("item", {})
-                                    norm_it = normalize_rollout_item(raw_it)
-                                    it_type = norm_it.get("type")
-                                    if it_type == "commandExecution":
-                                        self.active_threads[tid] = "Finished command, continuing..."
-                                    elif it_type == "reasoning":
-                                        self.active_threads[tid] = "Thinking..."
-                                    elif it_type == "subAgentActivity":
-                                        self.active_threads[tid] = f"Subagent: {norm_it.get('kind') or 'running'}"
-                                    await self.bridge.broadcast({
-                                        "type": "rollout_event",
-                                        "threadId": tid,
-                                        "turnId": payload.get("turn_id"),
-                                        "event": payload,
-                                        "normalizedItem": norm_it,
-                                    })
-                                    continue
-
-                                if pt in (
-                                    "task_started", "task_complete", "turn_aborted", "token_count",
-                                    "agent_message", "agent_reasoning", "exec_command_begin", "exec_command_end",
-                                    "mcp_tool_call_begin", "mcp_tool_call_end", "patch_apply_begin", "patch_apply_end",
-                                    "web_search_begin", "web_search_end", "error", "warning",
-                                ):
-                                    await self.bridge.broadcast({
-                                        "type": "rollout_event",
-                                        "threadId": tid,
-                                        "turnId": payload.get("turn_id"),
-                                        "event": payload,
-                                    })
-                            elif otype == "response_item":
-                                pl = obj.get("payload", {})
-                                rt = pl.get("type")
-                                label = None
-                                if rt == "custom_tool_call":
-                                    label = f"Calling {pl.get('name') or 'tool'}..."
-                                elif rt == "function_call":
-                                    label = f"Calling {pl.get('name') or 'function'}..."
-                                elif rt == "web_search_call":
-                                    label = "Searching the web..."
-                                elif rt == "reasoning":
-                                    label = "Thinking..."
-                                elif rt == "message" and pl.get("role") == "assistant":
-                                    label = "Writing response..."
-                                if label:
-                                    self.active_threads[tid] = label
-                                    await self.bridge.broadcast({
-                                        "type": "rollout_activity",
-                                        "threadId": tid,
-                                        "statusText": label,
-                                        "responseType": rt,
-                                    })
-                    except Exception:
-                        pass
+                    records = await asyncio.to_thread(self._read_records, info)
+                    for obj in records:
+                        await self._process_record(tid, obj)
         except asyncio.CancelledError:
             pass
+
+    @staticmethod
+    def _read_records(info: Dict[str, Any]) -> List[Dict[str, Any]]:
+        """Keep byte offsets at complete lines; writers can append in pieces."""
+        records = []
+        try:
+            with open(info["path"], "rb") as f:
+                if os.fstat(f.fileno()).st_size < info["offset"]:
+                    info["offset"] = 0
+                f.seek(info["offset"])
+                start = f.tell()
+                while f.tell() - start < 2 * 1024 * 1024:
+                    line = f.readline()
+                    if not line or not line.endswith(b"\n"):
+                        break
+                    info["offset"] = f.tell()
+                    try:
+                        obj = json.loads(line)
+                        if isinstance(obj, dict):
+                            records.append(obj)
+                    except (ValueError, UnicodeError):
+                        continue
+        except OSError:
+            pass
+        return records
+
+    async def _process_record(self, tid: str, obj: Dict[str, Any]):
+        otype = obj.get("type")
+        if otype == "event_msg":
+            payload = obj.get("payload", {})
+            if not isinstance(payload, dict):
+                return
+            pt = payload.get("type")
+            if pt == "task_started":
+                self.active_threads[tid] = "Codex working..."
+            elif pt in ("task_complete", "turn_aborted"):
+                self.active_threads.pop(tid, None)
+            elif pt == "item_completed":
+                raw_it = payload.get("item", {})
+                norm_it = normalize_rollout_item(raw_it)
+                it_type = norm_it.get("type")
+                if it_type == "commandExecution":
+                    self.active_threads[tid] = "Finished command, continuing..."
+                elif it_type == "reasoning":
+                    self.active_threads[tid] = "Thinking..."
+                elif it_type == "subAgentActivity":
+                    self.active_threads[tid] = f"Subagent: {norm_it.get('kind') or 'running'}"
+                await self.bridge.broadcast({
+                    "type": "rollout_event",
+                    "threadId": tid,
+                    "turnId": payload.get("turn_id"),
+                    "event": payload,
+                    "normalizedItem": norm_it,
+                })
+                return
+
+            if pt in (
+                "task_started", "task_complete", "turn_aborted", "token_count",
+                "agent_message", "agent_reasoning", "exec_command_begin", "exec_command_end",
+                "mcp_tool_call_begin", "mcp_tool_call_end", "patch_apply_begin", "patch_apply_end",
+                "web_search_begin", "web_search_end", "error", "warning",
+            ):
+                await self.bridge.broadcast({
+                    "type": "rollout_event",
+                    "threadId": tid,
+                    "turnId": payload.get("turn_id"),
+                    "event": payload,
+                })
+        elif otype == "response_item":
+            pl = obj.get("payload", {})
+            if not isinstance(pl, dict):
+                return
+            rt = pl.get("type")
+            label = None
+            if rt == "custom_tool_call":
+                label = f"Calling {pl.get('name') or 'tool'}..."
+            elif rt == "function_call":
+                label = f"Calling {pl.get('name') or 'function'}..."
+            elif rt == "web_search_call":
+                label = "Searching the web..."
+            elif rt == "reasoning":
+                label = "Thinking..."
+            elif rt == "message" and pl.get("role") == "assistant":
+                label = "Writing response..."
+            if label:
+                self.active_threads[tid] = label
+                await self.bridge.broadcast({
+                    "type": "rollout_activity",
+                    "threadId": tid,
+                    "statusText": label,
+                    "responseType": rt,
+                })
 
 
 bridge = CodexAppServerBridge()
@@ -707,6 +814,11 @@ app.add_middleware(
 @app.exception_handler(RuntimeError)
 async def runtime_error_handler(request: Request, exc: RuntimeError):
     return JSONResponse(status_code=400, content={"detail": str(exc)})
+
+
+@app.exception_handler(TimeoutError)
+async def timeout_error_handler(request: Request, exc: TimeoutError):
+    return JSONResponse(status_code=504, content={"detail": "Backend request timed out; check thread status before retrying"})
 
 
 def extract_token(request: Request) -> Optional[str]:
@@ -731,6 +843,10 @@ def require_auth(request: Request):
 
 
 async def _refresh_settings_cache() -> Dict[str, Any]:
+    return await _singleflight("settings", _load_settings_cache)
+
+
+async def _load_settings_cache() -> Dict[str, Any]:
     async def safe_req(m, p):
         try:
             return await bridge.request(m, p, timeout=8.0)
@@ -755,22 +871,7 @@ async def _refresh_settings_cache() -> Dict[str, Any]:
         "approval_policy": raw_cfg.get("approval_policy"),
         "sandbox_mode": raw_cfg.get("sandbox_mode"),
     }
-    archived = []
-    db_path = CODEX_HOME / "state_5.sqlite"
-    if db_path.exists():
-        try:
-            conn = sqlite3.connect(f"file:{db_path.as_posix()}?mode=ro", uri=True, timeout=2.0)
-            conn.row_factory = sqlite3.Row
-            for r in conn.execute("SELECT id, name, title, cwd, updated_at FROM threads WHERE archived = 1 ORDER BY updated_at DESC LIMIT 30").fetchall():
-                archived.append({
-                    "id": r["id"],
-                    "name": r["name"] or _clean_thread_preview(r["title"]) or "Untitled",
-                    "cwd": str(r["cwd"] or "").replace("\\\\?\\", ""),
-                    "updatedAt": r["updated_at"] or 0,
-                })
-            conn.close()
-        except Exception:
-            pass
+    archived = await asyncio.to_thread(_read_archived_threads)
 
     payload = {
         "config": slim_cfg,
@@ -801,7 +902,32 @@ async def _refresh_settings_cache() -> Dict[str, Any]:
     return payload
 
 
+def _read_archived_threads():
+    archived = []
+    db_path = CODEX_HOME / "state_5.sqlite"
+    if db_path.exists():
+        try:
+            conn = sqlite3.connect(f"file:{db_path.as_posix()}?mode=ro", uri=True, timeout=2.0)
+            conn.row_factory = sqlite3.Row
+            for r in conn.execute("SELECT id, name, title, cwd, updated_at FROM threads WHERE archived = 1 ORDER BY updated_at DESC LIMIT 30").fetchall():
+                archived.append({
+                    "id": r["id"],
+                    "name": r["name"] or _clean_thread_preview(r["title"]) or "Untitled",
+                    "cwd": str(r["cwd"] or "").replace("\\\\?\\", ""),
+                    "updatedAt": r["updated_at"] or 0,
+                })
+            conn.close()
+        except Exception:
+            pass
+
+    return archived
+
+
 async def _refresh_models_cache() -> Dict[str, Any]:
+    return await _singleflight("models", _load_models_cache)
+
+
+async def _load_models_cache() -> Dict[str, Any]:
     res, cfg = await asyncio.gather(bridge.request("model/list", {}), bridge.request("config/read", {}))
     raw_cfg = cfg.get("config", {})
     payload = {
@@ -813,6 +939,10 @@ async def _refresh_models_cache() -> Dict[str, Any]:
 
 
 async def _refresh_capabilities_cache(cwd: Optional[str]) -> Dict[str, Any]:
+    return await _singleflight(f"cap:{cwd or ''}", lambda: _load_capabilities_cache(cwd))
+
+
+async def _load_capabilities_cache(cwd: Optional[str]) -> Dict[str, Any]:
     async def safe_req(method: str, params: Dict[str, Any]):
         try:
             return await bridge.request(method, params, timeout=8.0)
@@ -902,9 +1032,8 @@ async def api_status(request: Request):
     host = request.client.host if request.client else None
     is_local = is_localhost_request(host)
     port = request.url.port or DEFAULT_PORT
-    lan_ip = get_lan_ip()
+    lan_ip, proxy = await asyncio.gather(asyncio.to_thread(get_lan_ip), asyncio.to_thread(check_proxy_health))
     token = make_session_token(AUTH_STATE["pin"])
-    proxy = check_proxy_health()
     res: Dict[str, Any] = {
         "appServerOnline": bool(bridge.initialized and bridge.proc and bridge.proc.returncode is None),
         "proxy": proxy,
@@ -1066,9 +1195,14 @@ def _read_codex_desktop_sidebar_state() -> Dict[str, Any]:
 async def api_threads(request: Request):
     require_auth(request)
     search = (request.query_params.get("search") or "").strip().lower()
+    return await _singleflight(f"threads_base:{search}", lambda: _api_threads(request))
+
+
+async def _api_threads(request: Request):
+    search = (request.query_params.get("search") or "").strip().lower()
     db_sig = _threads_db_sig()
     cached = _FAST_CACHE.get("threads_base")
-    if cached and cached.get("sig") == db_sig:
+    if cached and cached.get("sig") == db_sig and time.monotonic() - cached["ts"] < 2.0:
         base_payload = cached["val"]
     else:
         sidebar = await asyncio.to_thread(_read_codex_desktop_sidebar_state)
@@ -1146,8 +1280,13 @@ async def api_threads(request: Request):
             "pinnedIds": pinned_ids,
             "workspaces": workspaces,
         }
-        _FAST_CACHE["threads_base"] = {"sig": db_sig, "val": base_payload}
+        _FAST_CACHE["threads_base"] = {"sig": db_sig, "val": base_payload, "ts": time.monotonic()}
 
+    # Activity changes independently of SQLite and must not be frozen in the cache.
+    base_payload = {**base_payload, "threads": [
+        {**t, "status": {"type": "active" if t["id"] in watcher.active_threads else "idle"}}
+        for t in base_payload["threads"]
+    ]}
     if not search:
         return base_payload
     filtered = [
@@ -1192,6 +1331,10 @@ async def api_files(request: Request):
             return {"files": files[:60], "cwd": cwd}
         except Exception:
             pass
+    return await asyncio.to_thread(_list_files, cwd)
+
+
+def _list_files(cwd: str):
     items: List[Dict[str, Any]] = []
     skip = {".git", "node_modules", "__pycache__", ".next", ".venv", "venv", "dist", "build"}
     try:
@@ -1213,7 +1356,7 @@ async def api_files(request: Request):
 
 
 @app.get("/api/file-content")
-async def api_file_content(request: Request):
+def api_file_content(request: Request):
     require_auth(request)
     p_str = request.query_params.get("path", "").strip()
     cwd = request.query_params.get("cwd", "").strip()
@@ -1227,7 +1370,8 @@ async def api_file_content(request: Request):
     if not p.exists() or not p.is_file():
         raise HTTPException(status_code=404, detail=f"File not found: {p_str}")
     if p.stat().st_size > 256_000:
-        content = p.read_text(encoding="utf-8", errors="replace")[:64_000] + "\n\n...(truncated at 64 KB)..."
+        with p.open("r", encoding="utf-8", errors="replace") as f:
+            content = f.read(64_000) + "\n\n...(truncated at 64 KB)..."
     else:
         content = p.read_text(encoding="utf-8", errors="replace")
     return {"path": str(p), "name": p.name, "content": content}
@@ -1236,34 +1380,90 @@ async def api_file_content(request: Request):
 @app.post("/api/upload")
 async def api_upload(request: Request):
     require_auth(request)
-    body = await request.json()
-    fname = os.path.basename(body.get("filename") or "upload.png")
+    try:
+        body = await request.json()
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Invalid upload JSON")
+    if not isinstance(body, dict):
+        raise HTTPException(status_code=400, detail="Upload must be a JSON object")
+    return await asyncio.to_thread(_store_upload, body)
+
+
+def _store_upload(body: Dict[str, Any]) -> Dict[str, Any]:
+    filename = body.get("filename") or "upload.png"
+    if not isinstance(filename, str):
+        raise HTTPException(status_code=400, detail="Invalid filename")
+    fname = filename.replace("\\", "/").rsplit("/", 1)[-1] or "upload.png"
     data_b64 = body.get("dataBase64") or ""
-    if "," in data_b64:
-        data_b64 = data_b64.split(",", 1)[1]
-    raw = base64.b64decode(data_b64)
+    if not isinstance(data_b64, str):
+        raise HTTPException(status_code=400, detail="dataBase64 must be a string")
+    if data_b64.startswith("data:"):
+        header, sep, data_b64 = data_b64.partition(",")
+        if not sep or not header.endswith(";base64"):
+            raise HTTPException(status_code=400, detail="Expected a base64 data URL")
+    try:
+        raw = base64.b64decode(data_b64, validate=True)
+    except (ValueError, binascii.Error):
+        raise HTTPException(status_code=400, detail="Invalid base64 upload")
+    if not raw:
+        raise HTTPException(status_code=400, detail="Upload is empty")
+    # Use the actual format, not a phone-supplied suffix (often HEIC or absent).
+    try:
+        from PIL import Image, ImageOps, UnidentifiedImageError
+    except ImportError:
+        raise HTTPException(status_code=415, detail="Image uploads require Pillow on the host")
+    try:
+        if Path(fname).suffix.lower() in (".heic", ".heif") or b"ftyphei" in raw[:32] or b"ftypmif1" in raw[:32]:
+            try:
+                import pillow_heif
+                pillow_heif.register_heif_opener()
+            except ImportError:
+                pass
+        with Image.open(io.BytesIO(raw)) as image:
+            image_format = image.format
+            image.verify()
+        suffixes = {"PNG": ".png", "JPEG": ".jpg", "WEBP": ".webp", "GIF": ".gif"}
+        ext = suffixes.get(image_format)
+        if ext is None:
+            with Image.open(io.BytesIO(raw)) as image:
+                image = ImageOps.exif_transpose(image)
+                image = image.convert("RGBA" if "A" in image.getbands() else "RGB")
+                converted = io.BytesIO()
+                image.save(converted, format="PNG")
+                raw = converted.getvalue()
+            ext = ".png"
+    except (OSError, ValueError, SyntaxError, UnidentifiedImageError, Image.DecompressionBombError):
+        raise HTTPException(status_code=415, detail="Unsupported or invalid image; export as JPEG/PNG (HEIC requires pillow-heif on the host)")
     up_dir = APP_DIR / "uploads"
     up_dir.mkdir(parents=True, exist_ok=True)
-    ext = Path(fname).suffix or ".png"
     out_path = up_dir / f"{uuid.uuid4().hex[:12]}{ext}"
     out_path.write_bytes(raw)
-    return {"ok": True, "path": str(out_path), "name": fname}
+    return {"ok": True, "path": str(out_path), "name": fname,
+            "localImageUrl": "/api/local-image?" + urllib.parse.urlencode({"path": str(out_path)})}
 
 
 @app.get("/api/threads/{thread_id}")
 async def api_thread_read(thread_id: str, request: Request):
     require_auth(request)
+    return await _singleflight(f"thread:{thread_id}", lambda: _read_thread(thread_id))
+
+
+async def _read_thread(thread_id: str):
     ckey = f"thread:{thread_id}"
     cached = _FAST_CACHE.get(ckey)
     w_path = (watcher.watched_threads.get(thread_id) or {}).get("path")
-    if cached and w_path and cached.get("sig") == _stat_sig(Path(w_path)):
+    before = _stat_sig(Path(w_path)) if w_path else None
+    if cached and before and cached.get("sig") == before and time.monotonic() - cached["ts"] < 2.0:
         return cached["val"]
     res = await bridge.request("thread/read", {"threadId": thread_id, "includeTurns": True})
     thread = res.get("thread", {})
     rpath = thread.get("path") or w_path
     if rpath:
         watcher.watch(thread_id, rpath)
-        _FAST_CACHE[ckey] = {"sig": _stat_sig(Path(rpath)), "val": {"thread": thread}}
+        after = _stat_sig(Path(rpath))
+        # Never label a snapshot with a file revision written while the RPC ran.
+        if rpath == w_path and before == after:
+            _FAST_CACHE[ckey] = {"sig": after, "ts": time.monotonic(), "val": {"thread": thread}}
     return {"thread": thread}
 
 
@@ -1342,6 +1542,8 @@ async def api_thread_send(thread_id: str, request: Request):
     body = await request.json()
     text = (body.get("text") or "").strip()
     attachments = body.get("attachments") or []
+    if not isinstance(attachments, list) or any(not isinstance(att, dict) for att in attachments):
+        raise HTTPException(status_code=400, detail="attachments must be a list of objects")
     plan_mode = bool(body.get("planMode"))
     if not text and not attachments:
         raise HTTPException(status_code=400, detail="Message text cannot be empty")
@@ -1363,6 +1565,8 @@ async def api_thread_send(thread_id: str, request: Request):
             user_input.append({"type": "skill", "name": att["name"], "path": att["path"]})
         elif atype == "mention" and att.get("name") and att.get("path"):
             user_input.append({"type": "mention", "name": att["name"], "path": att["path"]})
+        else:
+            raise HTTPException(status_code=400, detail="Unsupported or incomplete attachment")
 
     active_tid, forked_thread = await _ensure_writable_thread(thread_id, approval_policy, model)
     if forked_thread:
@@ -1376,7 +1580,7 @@ async def api_thread_send(thread_id: str, request: Request):
                 timeout=20.0,
             )
             return {"mode": "steer", **steer_res}
-        except Exception:
+        except RuntimeError:
             pass
 
     turn_params: Dict[str, Any] = {
@@ -1419,7 +1623,7 @@ async def api_thread_rename(thread_id: str, request: Request):
         raise HTTPException(status_code=400, detail="Name required")
     res = await bridge.request("thread/name/set", {"threadId": thread_id, "name": name}, timeout=10.0)
     _FAST_CACHE.pop("threads_base", None)
-    await hub.broadcast({"type": "threads_changed"})
+    await bridge.broadcast({"type": "threads_changed"})
     return {"ok": True, "result": res}
 
 
@@ -1428,7 +1632,7 @@ async def api_thread_archive(thread_id: str, request: Request):
     require_auth(request)
     res = await bridge.request("thread/archive", {"threadId": thread_id}, timeout=10.0)
     _FAST_CACHE.pop("threads_base", None)
-    await hub.broadcast({"type": "threads_changed"})
+    await bridge.broadcast({"type": "threads_changed"})
     return {"ok": True, "result": res}
 
 
@@ -1437,7 +1641,7 @@ async def api_thread_delete(thread_id: str, request: Request):
     require_auth(request)
     res = await bridge.request("thread/delete", {"threadId": thread_id}, timeout=15.0)
     _FAST_CACHE.pop("threads_base", None)
-    await hub.broadcast({"type": "threads_changed"})
+    await bridge.broadcast({"type": "threads_changed"})
     return {"ok": True, "result": res}
 
 
@@ -1445,7 +1649,7 @@ async def api_thread_delete(thread_id: str, request: Request):
 async def api_thread_pin(thread_id: str, request: Request):
     require_auth(request)
     body = await request.json() if request.headers.get("content-length", "0") != "0" else {}
-    sidebar = _read_codex_desktop_sidebar_state()
+    sidebar = await asyncio.to_thread(_read_codex_desktop_sidebar_state)
     currently_pinned = thread_id in sidebar["pinnedIds"]
     target_pinned = body.get("pinned") if "pinned" in body else (not currently_pinned)
     pins = list(AUTH_STATE.get("pinnedIds") or [])
@@ -1464,8 +1668,8 @@ async def api_thread_pin(thread_id: str, request: Request):
     AUTH_STATE["unpinnedIds"] = unpins
     CONFIG_STATE_FILE.write_text(json.dumps(AUTH_STATE, indent=2), encoding="utf-8")
     _FAST_CACHE.pop("threads_base", None)
-    updated = _read_codex_desktop_sidebar_state()
-    await hub.broadcast({"type": "threads_changed"})
+    updated = await asyncio.to_thread(_read_codex_desktop_sidebar_state)
+    await bridge.broadcast({"type": "threads_changed"})
     return {"ok": True, "pinned": target_pinned, "pinnedIds": updated["pinnedIds"]}
 
 
@@ -1475,7 +1679,7 @@ async def api_thread_open_app(thread_id: str, request: Request):
     body = await request.json() if request.headers.get("content-length", "0") != "0" else {}
     cwd = str(body.get("cwd") or "").strip()
     if not cwd:
-        db_row = _read_codex_desktop_sidebar_state()["dbThreads"].get(thread_id, {})
+        db_row = (await asyncio.to_thread(_read_codex_desktop_sidebar_state))["dbThreads"].get(thread_id, {})
         cwd = str(db_row.get("cwd") or "").strip()
     if not cwd or not Path(cwd).exists():
         raise HTTPException(status_code=404, detail="Workspace path not found")
@@ -1522,7 +1726,7 @@ async def api_project_create(request: Request):
     finally:
         conn.close()
     _FAST_CACHE.pop("threads_base", None)
-    await hub.broadcast({"type": "threads_changed"})
+    await bridge.broadcast({"type": "threads_changed"})
     return {"ok": True, "id": pid, "name": name, "roots": roots}
 
 
@@ -1552,7 +1756,7 @@ async def api_project_update(project_id: str, request: Request):
     finally:
         conn.close()
     _FAST_CACHE.pop("threads_base", None)
-    await hub.broadcast({"type": "threads_changed"})
+    await bridge.broadcast({"type": "threads_changed"})
     return {"ok": True, "id": project_id, "name": name, "roots": roots}
 
 
@@ -1572,7 +1776,7 @@ async def api_project_delete(project_id: str, request: Request):
     finally:
         conn.close()
     _FAST_CACHE.pop("threads_base", None)
-    await hub.broadcast({"type": "threads_changed"})
+    await bridge.broadcast({"type": "threads_changed"})
     return {"ok": True}
 
 
@@ -1581,7 +1785,7 @@ async def api_thread_status(thread_id: str, request: Request):
     require_auth(request)
     tr = await bridge.request("thread/read", {"threadId": thread_id, "includeTurns": False}, timeout=10.0)
     th = tr.get("thread", {})
-    db_row = _read_codex_desktop_sidebar_state()["dbThreads"].get(thread_id, {})
+    db_row = (await asyncio.to_thread(_read_codex_desktop_sidebar_state))["dbThreads"].get(thread_id, {})
     rate_limits = None
     try:
         rate_limits = await bridge.request("account/rateLimits/read", {}, timeout=5.0)
@@ -1601,7 +1805,7 @@ async def api_thread_status(thread_id: str, request: Request):
         "effort": cfg.get("model_reasoning_effort"),
         "tokensUsed": db_row.get("tokens_used") or 0,
         "rateLimits": rate_limits,
-        "proxy": check_proxy_health(),
+        "proxy": await asyncio.to_thread(check_proxy_health),
     }
 
 
@@ -1769,26 +1973,26 @@ async def api_thread_git_action(thread_id: str, request: Request):
             raise HTTPException(status_code=403, detail="Path escapes workspace")
 
     if action == "stage" and rel_path:
-        rc, out = _run_git(cwd, ["add", "--", rel_path])
+        rc, out = await asyncio.to_thread(_run_git, cwd, ["add", "--", rel_path])
     elif action == "unstage" and rel_path:
-        rc, out = _run_git(cwd, ["reset", "HEAD", "--", rel_path])
+        rc, out = await asyncio.to_thread(_run_git, cwd, ["reset", "HEAD", "--", rel_path])
     elif action == "revert" and rel_path:
-        _run_git(cwd, ["reset", "HEAD", "--", rel_path])
-        rc, out = _run_git(cwd, ["checkout", "--", rel_path])
+        await asyncio.to_thread(_run_git, cwd, ["reset", "HEAD", "--", rel_path])
+        rc, out = await asyncio.to_thread(_run_git, cwd, ["checkout", "--", rel_path])
     elif action == "stageAll":
-        rc, out = _run_git(cwd, ["add", "-A"])
+        rc, out = await asyncio.to_thread(_run_git, cwd, ["add", "-A"])
     elif action == "unstageAll":
-        rc, out = _run_git(cwd, ["reset"])
+        rc, out = await asyncio.to_thread(_run_git, cwd, ["reset"])
     elif action == "commit":
         msg = (body.get("message") or "Update via Codex Remote").strip()
-        rc, out = _run_git(cwd, ["commit", "-m", msg])
+        rc, out = await asyncio.to_thread(_run_git, cwd, ["commit", "-m", msg])
     else:
         raise HTTPException(status_code=400, detail="Unknown git action")
     return {"ok": rc == 0, "output": out}
 
 
 @app.get("/api/threads/{thread_id}/subagents")
-async def api_thread_subagents(thread_id: str, request: Request):
+def api_thread_subagents(thread_id: str, request: Request):
     require_auth(request)
     db_path = CODEX_HOME / "state_5.sqlite"
     rows: List[Dict[str, Any]] = []
@@ -1839,8 +2043,6 @@ async def api_settings_get(request: Request):
     c = _FAST_CACHE.get("settings")
     if c:
         age = time.monotonic() - c["ts"]
-        if not c["val"].get("mcps") and age > 2.0:
-            return await _refresh_settings_cache()
         if age > 20.0:
             asyncio.create_task(_refresh_settings_cache())
         return c["val"]
@@ -1971,9 +2173,9 @@ async def websocket_endpoint(websocket: WebSocket):
         await websocket.close(code=4401)
         return
     await websocket.accept()
-    bridge.ws_clients.add(websocket)
+    bridge.add_client(websocket)
     try:
-        await websocket.send_text(json.dumps({
+        bridge._enqueue(websocket, json.dumps({
             "type": "hello",
             "appServerOnline": bool(bridge.initialized and bridge.proc and bridge.proc.returncode is None),
             "pendingApprovals": list(bridge.pending_approvals.values()),
@@ -1989,17 +2191,17 @@ async def websocket_endpoint(websocket: WebSocket):
                     if p:
                         watcher.watch(data["threadId"], p)
                 elif data.get("type") == "ping":
-                    await websocket.send_text(json.dumps({"type": "pong"}))
+                    bridge._enqueue(websocket, json.dumps({"type": "pong"}))
             except Exception:
                 pass
     except WebSocketDisconnect:
         pass
     finally:
-        bridge.ws_clients.discard(websocket)
+        bridge.remove_client(websocket)
 
 
 @app.get("/api/local-image")
-async def api_local_image(request: Request):
+def api_local_image(request: Request):
     require_auth(request)
     raw = request.query_params.get("path", "").strip()
     if raw.startswith("file:///"):
@@ -2013,7 +2215,7 @@ async def api_local_image(request: Request):
 
 
 @app.get("/api/qr")
-async def api_qr(request: Request):
+def api_qr(request: Request):
     require_auth(request)
     text = request.query_params.get("text") or f"http://{get_lan_ip()}:{DEFAULT_PORT}/?pair={make_session_token(AUTH_STATE['pin'])}"
     qr = qrcode.QRCode(border=2, box_size=10)

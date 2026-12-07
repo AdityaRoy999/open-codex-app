@@ -17,6 +17,26 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Set up Node.js for UI regression checks
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Test mobile attachments and conversation rendering
+        run: |
+          npm ci --prefix tests --no-audit --no-fund
+          npm test --prefix tests
+
+      - name: Test backend synchronization and image uploads
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+
+      - name: Run backend regression checks
+        run: |
+          python3 -m pip install -r requirements.txt
+          python3 -m unittest discover -s tests -p 'test_*.py'
+
       - name: Install XcodeGen
         run: brew install xcodegen
 

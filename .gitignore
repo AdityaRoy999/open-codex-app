@@ -1,8 +1,10 @@
 __pycache__/
 *.pyc
 .remote_state.json
+uploads/
 .DS_Store
 ios/CodexRemote/build/
 ios/CodexRemote/CodexRemote.xcodeproj/
 *.ipa
 *.xcarchive
+node_modules/

@@ -1,0 +1,7 @@
+# Python 3.11+; includes the HTTP test client and native iPhone photo decoding.
+fastapi>=0.115,<1
+uvicorn[standard]>=0.35,<1
+qrcode>=8,<9
+Pillow>=11.3,<13
+pillow-heif>=1,<2
+httpx>=0.28,<1
