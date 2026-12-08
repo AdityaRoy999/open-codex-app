@@ -2,7 +2,7 @@
   "name": "Open Codex App",
   "identifier": "com.adityaroy.opencodex.source",
   "subtitle": "Codex Remote Control for iOS",
-  "description": "Official SideStore & AltStore source for Codex Remote (open-codex-app).",
+  "description": "SideStore and AltStore source for the independent Codex Remote companion app.",
   "iconURL": "https://raw.githubusercontent.com/AdityaRoy999/open-codex-app/main/ios/AppIcon-1024.png",
   "sourceURL": "https://raw.githubusercontent.com/AdityaRoy999/open-codex-app/main/apps.json",
   "apps": [
@@ -19,7 +19,7 @@
         {
           "version": "1.0.3",
           "date": "2026-12-08T11:03:23Z",
-          "localizedDescription": "Image attachment previews and retries, a compact mobile Actions menu, responsive conversation disclosures, improved stream recovery, and native host settings without the floating overlay.",
+          "localizedDescription": "Fixed the clipped Actions menu and added smooth menu transitions, the Codex app icon, opt-in local completion notifications, queued approvals and question forms, per-chat effort settings, and refreshed Git changes. Notifications require an active connection; background push is not included.",
           "downloadURL": "https://github.com/AdityaRoy999/open-codex-app/releases/download/v1.0.3/CodexRemote.ipa",
           "size": 932254,
           "minOSVersion": "15.0"
