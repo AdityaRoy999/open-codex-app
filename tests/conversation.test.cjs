@@ -97,13 +97,14 @@ test('125 historical rows and live shell retain identity through toggles, stream
   } finally { a.close(); }
 });
 
-test('rapid toggles settle synchronously without measuring layout or stale animation cleanup', () => {
+test('spring disclosure reverses from its current height and stale completion cannot hide a reopened body', () => {
   const a = app();
   try {
     seed(a);
     const row = a.w.document.getElementById('item-cmd-1');
     const body = row.querySelector('.shell-card');
-    body.getBoundingClientRect = () => { throw Error('toggle forced layout'); };
+    let reads=0;
+    body.getBoundingClientRect = () => { reads++; return {height:120}; };
     Object.defineProperty(body, 'scrollHeight', { get() { throw Error('toggle measured height'); } });
     a.eval("toggleRow('cmd-1')");
     const staleFinish = a.animations[0].onfinish;
@@ -114,11 +115,14 @@ test('rapid toggles settle synchronously without measuring layout or stale anima
     assert.equal(row.classList.contains('open'), true);
     a.eval("toggleRow('cmd-1')");
     assert.equal(row.classList.contains('open'), false);
+    const closing=body._accAnim;
+    assert.ok(closing, 'closing should animate instead of snapping shut');
+    assert.equal(closing.keyframes[0].height, '120px');
+    assert.equal(closing.keyframes.at(-1).height, '0px');
+    assert.ok(a.animations.slice(0,-1).every(animation=>animation.cancelled));
+    assert.ok(reads<=12, 'read only the selected body at most twice per toggle');
+    closing.onfinish();
     assert.equal(body._accAnim, null);
-    for (const animation of a.animations) {
-      assert.ok(animation.cancelled);
-      for (const frame of animation.keyframes) assert.deepEqual(Object.keys(frame), ['opacity']);
-    }
     assert.equal(body.style.display, '');
     assert.equal(body.style.height, '');
     assert.equal(body.style.overflow, '');

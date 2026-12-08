@@ -76,6 +76,8 @@ struct ContentView: View {
                 } onOpenSettings: {
                     openSettings()
                 }
+                // The page owns device safe-area padding; keep SwiftUI keyboard avoidance.
+                .ignoresSafeArea(.container, edges: .all)
             } else {
                 ScrollView { connectCard }
             }
@@ -250,6 +252,14 @@ struct CodexWebView: UIViewRepresentable {
         cfg.ignoresViewportScaleLimits = true
         cfg.userContentController.add(context.coordinator, name: Self.settingsHandler)
         cfg.userContentController.add(context.coordinator, name: Self.notificationsHandler)
+        // Let the page distinguish this layout from older, safe-area-constrained hosts.
+        cfg.userContentController.addUserScript(WKUserScript(source: """
+            window.__codexNativeLayout = Object.freeze({
+                version: 1,
+                edgeToEdge: true,
+                safeAreaOwner: 'web'
+            });
+            """, injectionTime: .atDocumentStart, forMainFrameOnly: true))
         cfg.userContentController.addUserScript(WKUserScript(source: """
             (() => {
                 const button = document.getElementById('native-host-settings');
@@ -261,6 +271,11 @@ struct CodexWebView: UIViewRepresentable {
         wv.isOpaque = false
         wv.backgroundColor = UIColor(red: 18/255, green: 18/255, blue: 21/255, alpha: 1)
         wv.scrollView.backgroundColor = wv.backgroundColor
+        // Avoid adding native device insets on top of the page's env(safe-area-inset-*).
+        wv.scrollView.contentInsetAdjustmentBehavior = .never
+        wv.scrollView.contentInset = .zero
+        wv.scrollView.automaticallyAdjustsScrollIndicatorInsets = false
+        wv.scrollView.scrollIndicatorInsets = .zero
         wv.scrollView.bounces = true
         wv.scrollView.keyboardDismissMode = .interactive
         wv.allowsBackForwardNavigationGestures = true

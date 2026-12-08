@@ -9,6 +9,7 @@ import sqlite3
 import tempfile
 import time
 import unittest
+from contextlib import asynccontextmanager
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
@@ -41,6 +42,21 @@ def request(path="/api/settings", body=None):
                     "query_string": b"", "headers": [], "client": ("127.0.0.1", 1)}, receive)
 
 
+class FakeWorkerPool:
+    """Route tests reuse an in-memory bridge; any real process start is forbidden."""
+    def __init__(self, bridge):
+        self.bridge = bridge
+        self._active_turns = {}
+    def get(self, thread_id):
+        return None
+    @asynccontextmanager
+    async def session(self, thread_id=None, mark_persisted=False):
+        yield SimpleNamespace(worker=self.bridge, rebind=Mock(), mark_persisted=Mock(),
+                              mark_turn_started=Mock(), compact_seq=lambda: 0, mark_compacting=Mock())
+    async def release_thread(self, thread_id):
+        return False
+
+
 class BackendTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.temp = tempfile.TemporaryDirectory()
@@ -51,9 +67,13 @@ class BackendTests(unittest.IsolatedAsyncioTestCase):
                         patch.object(server, "CODEX_HOME", self.root),
                         patch.object(server, "CONFIG_STATE_FILE", self.root / "state.json"),
                         patch.object(server, "AUTH_STATE", {"pin": "test-pin", "secret": "test-secret"}),
-                        patch.object(server, "bridge", server.CodexAppServerBridge())]
+                        patch.object(server, "bridge", server.CodexAppServerBridge()),
+                        patch.object(server.CodexAppServerBridge, "start", AsyncMock(side_effect=AssertionError("Live Codex start forbidden in tests")))]
         for item in self.patches:
             item.start()
+        pool_patch = patch.object(server, "worker_pool", FakeWorkerPool(server.bridge))
+        pool_patch.start()
+        self.patches.append(pool_patch)
         server.watcher = server.RolloutWatcher(server.bridge)
         self.client = httpx.AsyncClient(transport=httpx.ASGITransport(app=server.app,
                                         client=("127.0.0.1", 1)), base_url="http://backend.test")
@@ -151,7 +171,7 @@ class BackendTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(pending["id"], 42)
         self.assertEqual(pending["requestId"], "42")
         self.assertEqual(pending["kind"], "user_input")
-        self.assertEqual(server.CodexAppServerBridge._request_kind("item/permissions/requestApproval"), "unsupported")
+        self.assertEqual(server.CodexAppServerBridge._request_kind("item/permissions/requestApproval"), "permissions")
 
     async def test_approval_responder_validates_typed_payloads_and_preserves_pending_on_error(self):
         stream = SimpleNamespace(write=Mock(), drain=AsyncMock())
@@ -174,7 +194,7 @@ class BackendTests(unittest.IsolatedAsyncioTestCase):
         stream = SimpleNamespace(write=Mock(), drain=AsyncMock())
         server.bridge.proc = SimpleNamespace(stdin=stream)
         server.bridge.pending_approvals["unknown"] = server.CodexAppServerBridge._pending_request(
-            "unknown", "item/permissions/requestApproval", {"reason": "permissions"})
+            "unknown", "account/chatgptAuthTokens/refresh", {})
         response = await self.client.post("/api/approvals/unknown", json={"decision": "accept"})
         self.assertEqual(response.status_code, 409)
         stream.write.assert_not_called()

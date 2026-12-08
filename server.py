@@ -17,8 +17,9 @@ import time
 import urllib.parse
 import urllib.request
 import uuid
+from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Set
+from typing import Any, Callable, Dict, List, Optional, Set
 
 import uvicorn
 import qrcode
@@ -188,14 +189,152 @@ def ensure_proxy_running():
             pass
 
 
-class CodexAppServerBridge:
-    """Manages a persistent `codex app-server --stdio` subprocess and broadcasts events."""
+def _valid_requested_permissions(value: Any) -> bool:
+    """Recognize the installed protocol's permission profile without inventing grants."""
+    if not isinstance(value, dict) or set(value) - {"network", "fileSystem"}:
+        return False
+    network = value.get("network")
+    if network is not None and (not isinstance(network, dict) or
+                                (network.get("enabled") is not None and type(network["enabled"]) is not bool)):
+        return False
+    fs = value.get("fileSystem")
+    if fs is None:
+        return True
+    if not isinstance(fs, dict):
+        return False
+    depth = fs.get("globScanMaxDepth")
+    if depth is not None and (type(depth) is not int or depth < 1):
+        return False
+    for key in ("read", "write"):
+        paths = fs.get(key)
+        if paths is not None and (not isinstance(paths, list) or any(not isinstance(p, str) or not p for p in paths)):
+            return False
+    entries = fs.get("entries")
+    if entries is not None:
+        if not isinstance(entries, list):
+            return False
+        for entry in entries:
+            if not isinstance(entry, dict) or entry.get("access") not in ("read", "write", "deny"):
+                return False
+            path = entry.get("path")
+            if not isinstance(path, dict):
+                return False
+            kind = path.get("type")
+            if kind in ("path", "glob_pattern"):
+                field = "path" if kind == "path" else "pattern"
+                if not isinstance(path.get(field), str) or not path[field]:
+                    return False
+            elif kind == "special":
+                special = path.get("value")
+                if not isinstance(special, dict):
+                    return False
+                name = special.get("kind")
+                if name not in ("root", "minimal", "project_roots", "tmpdir", "slash_tmp", "unknown"):
+                    return False
+                if name == "unknown" and not isinstance(special.get("path"), str):
+                    return False
+                if special.get("subpath") is not None and not isinstance(special["subpath"], str):
+                    return False
+            else:
+                return False
+    return True
 
-    def __init__(self):
+
+def _validate_permission_response(requested: Any, response: Dict[str, Any]):
+    # This UI supports deny-all or exactly the requested profile. Partial grants,
+    # path normalization, policy amendments, and unrequested privileges are excluded.
+    if set(response) - {"permissions", "scope", "strictAutoReview"}:
+        raise HTTPException(status_code=400, detail="Unsupported permission response fields")
+    scope = response.get("scope", "turn")
+    if scope not in ("turn", "session"):
+        raise HTTPException(status_code=400, detail="Permission scope must be turn or session")
+    strict_auto_review = response.get("strictAutoReview")
+    if strict_auto_review is not None and type(strict_auto_review) is not bool:
+        raise HTTPException(status_code=400, detail="strictAutoReview must be boolean or null")
+    granted = response.get("permissions")
+    if not isinstance(granted, dict):
+        raise HTTPException(status_code=400, detail="permissions must be an object")
+    if not granted:
+        if scope != "turn":
+            raise HTTPException(status_code=400, detail="Decline with empty permissions and turn scope")
+        return
+    if (not _valid_requested_permissions(requested) or
+            json.dumps(granted, sort_keys=True) != json.dumps(requested, sort_keys=True)):
+        raise HTTPException(status_code=400, detail="Grant only exactly the permissions requested by Codex")
+
+
+def _validate_approval_response(method: str, response: Dict[str, Any]):
+    if set(response) != {"decision"}:
+        raise HTTPException(status_code=400, detail="Approval responses require a decision")
+    decision = response.get("decision")
+
+    if method == "item/fileChange/requestApproval":
+        valid = {"accept", "acceptForSession", "decline", "cancel"}
+        if decision not in valid:
+            raise HTTPException(status_code=400, detail="Unsupported file-change approval decision")
+        return
+
+    if method == "item/commandExecution/requestApproval":
+        if decision in {"accept", "acceptForSession", "decline", "cancel"}:
+            return
+        if isinstance(decision, dict) and set(decision) == {"acceptWithExecpolicyAmendment"}:
+            amendment = decision["acceptWithExecpolicyAmendment"]
+            if (isinstance(amendment, dict) and set(amendment) == {"execpolicy_amendment"} and
+                    isinstance(amendment["execpolicy_amendment"], list) and
+                    all(isinstance(item, str) for item in amendment["execpolicy_amendment"])):
+                return
+        if isinstance(decision, dict) and set(decision) == {"applyNetworkPolicyAmendment"}:
+            amendment = decision["applyNetworkPolicyAmendment"]
+            policy = amendment.get("network_policy_amendment") if isinstance(amendment, dict) else None
+            if (isinstance(amendment, dict) and set(amendment) == {"network_policy_amendment"} and
+                    isinstance(policy, dict) and set(policy) == {"action", "host"} and
+                    policy["action"] in {"allow", "deny"} and isinstance(policy["host"], str)):
+                return
+        raise HTTPException(status_code=400, detail="Unsupported command approval decision")
+
+    if method in {"execCommandApproval", "applyPatchApproval"}:
+        if decision in {"approved", "approved_for_session", "timed_out", "abort"}:
+            return
+        if isinstance(decision, dict) and set(decision) == {"approved_execpolicy_amendment"}:
+            amendment = decision["approved_execpolicy_amendment"]
+            if (isinstance(amendment, dict) and set(amendment) == {"proposed_execpolicy_amendment"} and
+                    isinstance(amendment["proposed_execpolicy_amendment"], list) and
+                    all(isinstance(item, str) for item in amendment["proposed_execpolicy_amendment"])):
+                return
+        if isinstance(decision, dict) and set(decision) == {"network_policy_amendment"}:
+            amendment = decision["network_policy_amendment"]
+            policy = amendment.get("network_policy_amendment") if isinstance(amendment, dict) else None
+            if (isinstance(amendment, dict) and set(amendment) == {"network_policy_amendment"} and
+                    isinstance(policy, dict) and set(policy) == {"action", "host"} and
+                    policy["action"] in {"allow", "deny"} and isinstance(policy["host"], str)):
+                return
+        if isinstance(decision, dict) and set(decision) == {"denied"}:
+            denied = decision["denied"]
+            if (isinstance(denied, dict) and set(denied) == {"rejection"} and
+                    isinstance(denied["rejection"], str)):
+                return
+        raise HTTPException(status_code=400, detail="Unsupported legacy approval decision")
+
+    raise HTTPException(status_code=409, detail="This request type is not supported by the mobile controls")
+
+
+class CodexAppServerBridge:
+    """Manages a `codex app-server --stdio` subprocess and broadcasts events."""
+
+    def __init__(self, primary: Optional["CodexAppServerBridge"] = None, worker_id: int = 0):
+        self.primary: CodexAppServerBridge = primary if primary is not None else self
+        self.worker_id: int = worker_id
         self.proc: Optional[asyncio.subprocess.Process] = None
         self.next_id: int = 1
         self.pending: Dict[int, asyncio.Future] = {}
-        self.pending_approvals: Dict[str, Dict[str, Any]] = {}
+        if primary is None:
+            self.pending_approvals: Dict[str, Dict[str, Any]] = {}
+            self._approval_owners: Dict[str, CodexAppServerBridge] = {}
+            self.token_usage: Dict[str, Dict[str, Any]] = {}
+        else:
+            self.pending_approvals = primary.pending_approvals
+            self._approval_owners = primary._approval_owners
+            self.token_usage = primary.token_usage
         self._responding_requests: Set[str] = set()
         self.ws_clients: Set[WebSocket] = set()
         self._ws_queues: Dict[WebSocket, asyncio.Queue] = {}
@@ -207,11 +346,16 @@ class CodexAppServerBridge:
         self.initialized = False
         self.codex_exe = "codex"
         self.server_info: Dict[str, Any] = {}
+        self.on_notification: Optional[Callable[["CodexAppServerBridge", str, Dict[str, Any]], None]] = None
+        self.on_approval_resolved: Optional[Callable[["CodexAppServerBridge", str], None]] = None
+        self.on_disconnected: Optional[Callable[["CodexAppServerBridge"], None]] = None
 
     @staticmethod
     def _request_kind(method: str) -> str:
         if method == "item/tool/requestUserInput":
             return "user_input"
+        if method == "item/permissions/requestApproval":
+            return "permissions"
         if method in {
             "item/commandExecution/requestApproval",
             "item/fileChange/requestApproval",
@@ -222,11 +366,17 @@ class CodexAppServerBridge:
         return "unsupported"
 
     @classmethod
-    def _pending_request(cls, request_id: Any, method: str, params: Any) -> Dict[str, Any]:
-        request_key = str(request_id)
+    def _pending_request(
+        cls,
+        request_id: Any,
+        method: str,
+        params: Any,
+        request_key: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        req_key = request_key if request_key is not None else str(request_id)
         return {
             "id": request_id,
-            "requestId": request_key,
+            "requestId": req_key,
             "method": method,
             "kind": cls._request_kind(method),
             "params": params if isinstance(params, dict) else {},
@@ -264,6 +414,11 @@ class CodexAppServerBridge:
 
     async def _cleanup_proc(self):
         self.initialized = False
+        stale_keys = [k for k, owner in list(self._approval_owners.items()) if owner is self]
+        for k in stale_keys:
+            self._approval_owners.pop(k, None)
+            self.pending_approvals.pop(k, None)
+            await self.broadcast({"type": "approval_resolved", "requestId": k})
         cancelled = []
         for t in (self.reader_task, self.stderr_task):
             if t and not t.done():
@@ -273,13 +428,21 @@ class CodexAppServerBridge:
             await asyncio.gather(*cancelled, return_exceptions=True)
         if self.proc and self.proc.returncode is None:
             try:
-                self.proc.terminate()
-                await asyncio.wait_for(self.proc.wait(), timeout=2.0)
+                if self.proc.stdin:
+                    self.proc.stdin.close()
+            except Exception:
+                pass
+            try:
+                await asyncio.wait_for(self.proc.wait(), timeout=0.15)
             except Exception:
                 try:
-                    self.proc.kill()
+                    self.proc.terminate()
+                    await asyncio.wait_for(self.proc.wait(), timeout=2.0)
                 except Exception:
-                    pass
+                    try:
+                        self.proc.kill()
+                    except Exception:
+                        pass
         self.proc = None
         for fut in self.pending.values():
             if not fut.done():
@@ -321,9 +484,10 @@ class CodexAppServerBridge:
                             fut.set_result(msg.get("result"))
                 elif "id" in msg and "method" in msg:
                     # Server-initiated approval or user-input request.
-                    req_key = str(msg["id"])
-                    pending = self._pending_request(msg["id"], msg["method"], msg.get("params", {}))
+                    req_key = f"w{self.worker_id}:{msg['id']}" if self.primary is not self else str(msg["id"])
+                    pending = self._pending_request(msg["id"], msg["method"], msg.get("params", {}), request_key=req_key)
                     self.pending_approvals[req_key] = pending
+                    self._approval_owners[req_key] = self
                     await self.broadcast({
                         "type": "approval_request",
                         "requestId": req_key,
@@ -334,10 +498,18 @@ class CodexAppServerBridge:
                 elif "method" in msg:
                     params = msg.get("params") or {}
                     tid = params.get("threadId") or (params.get("thread") or {}).get("id")
+                    if msg["method"] == "thread/tokenUsage/updated" and tid and isinstance(params.get("tokenUsage"), dict):
+                        self.token_usage[tid] = {"tokenUsage": params["tokenUsage"], "turnId": params.get("turnId"),
+                                                 "observedAt": time.time(), "source": "app-server"}
                     if tid:
                         _FAST_CACHE.pop(f"thread:{tid}", None)
                     if msg["method"].startswith(("thread/", "turn/")):
                         _FAST_CACHE.pop("threads_base", None)
+                    if self.on_notification:
+                        try:
+                            self.on_notification(self, msg["method"], params)
+                        except Exception:
+                            pass
                     await self.broadcast({
                         "type": "rpc_notification",
                         "method": msg["method"],
@@ -353,6 +525,11 @@ class CodexAppServerBridge:
                 if not fut.done():
                     fut.set_exception(RuntimeError("Codex app-server disconnected"))
             self.pending.clear()
+            if self.on_disconnected:
+                try:
+                    self.on_disconnected(self)
+                except Exception:
+                    pass
 
     async def _raw_notify(self, method: str, params: Dict[str, Any]):
         if not self.proc or not self.proc.stdin:
@@ -386,6 +563,9 @@ class CodexAppServerBridge:
         return await self._raw_request(method, params, timeout=timeout)
 
     async def respond_approval(self, request_key: str, response_payload: Dict[str, Any]):
+        owner = self._approval_owners.get(request_key)
+        if owner is not None and owner is not self:
+            return await owner.respond_approval(request_key, response_payload)
         req = self.pending_approvals.get(request_key)
         if not req:
             raise HTTPException(status_code=404, detail="Approval request not found or already resolved")
@@ -395,7 +575,9 @@ class CodexAppServerBridge:
             raise HTTPException(status_code=409, detail="A response for this request is already being sent")
         if not isinstance(response_payload, dict):
             raise HTTPException(status_code=400, detail="Response must be a JSON object")
-        if req["kind"] == "user_input":
+        if req["kind"] == "permissions":
+            _validate_permission_response(req.get("params", {}).get("permissions"), response_payload)
+        elif req["kind"] == "user_input":
             questions = req.get("params", {}).get("questions", [])
             question_ids = {q.get("id") for q in questions if isinstance(q, dict) and isinstance(q.get("id"), str)}
             answers = response_payload.get("answers")
@@ -409,8 +591,9 @@ class CodexAppServerBridge:
                     raise HTTPException(status_code=400, detail="Answers must be non-empty lists of short text values")
         else:
             if (set(response_payload) != {"decision"} or
-                    response_payload.get("decision") not in {"accept", "acceptForSession", "decline", "cancel"}):
+                    response_payload.get("decision") is None):
                 raise HTTPException(status_code=400, detail="Unsupported approval decision")
+            _validate_approval_response(req["method"], response_payload)
         if not self.proc or not self.proc.stdin:
             raise HTTPException(status_code=503, detail="app-server not running")
         msg = {"jsonrpc": "2.0", "id": req["id"], "result": response_payload}
@@ -424,6 +607,12 @@ class CodexAppServerBridge:
         finally:
             self._responding_requests.discard(request_key)
         self.pending_approvals.pop(request_key, None)
+        self._approval_owners.pop(request_key, None)
+        if self.on_approval_resolved:
+            try:
+                self.on_approval_resolved(self, request_key)
+            except Exception:
+                pass
         await self.broadcast({"type": "approval_resolved", "requestId": request_key})
 
     def add_client(self, ws: WebSocket):
@@ -475,10 +664,347 @@ class CodexAppServerBridge:
             pass
 
     async def broadcast(self, event: Dict[str, Any]):
+        if self.primary is not self:
+            return await self.primary.broadcast(event)
         if self.ws_clients:
             txt = json.dumps(event, ensure_ascii=False)
             for ws in list(self.ws_clients):
                 self._enqueue(ws, txt)
+
+
+class _WorkerSession:
+    """Tracks an active write operation on a ThreadWorkerPool worker."""
+
+    def __init__(self, pool: "ThreadWorkerPool", worker: CodexAppServerBridge, thread_id: Optional[str]):
+        self.pool = pool
+        self.worker = worker
+        self.thread_id = thread_id
+
+    def rebind(self, new_thread_id: str):
+        old_tid = self.thread_id
+        self.thread_id = new_thread_id
+        self.pool.bind(self.worker, new_thread_id, old_thread_id=old_tid)
+
+    def mark_persisted(self):
+        self.pool._persisted_workers.add(self.worker.worker_id)
+
+    def mark_turn_started(self, turn_id: Optional[str]):
+        self.pool.mark_turn_started(self.worker, turn_id)
+
+    def compact_seq(self) -> int:
+        return self.pool._compact_seq.get(self.worker.worker_id, 0)
+
+    def mark_compacting(self, thread_id: str, before_seq: int):
+        self.pool.mark_compacting(self.worker, thread_id, before_seq)
+
+
+class ThreadWorkerPool:
+    """Runs thread-mutating RPCs in isolated per-thread `app-server` workers that release locks when idle."""
+
+    POST_TURN_RELEASE_DELAY = 0.35
+    DRAFT_IDLE_TTL = 300.0
+    MAX_DRAFT_WORKERS = 3
+
+    def __init__(self, primary: CodexAppServerBridge):
+        self.primary = primary
+        self.workers: Dict[str, CodexAppServerBridge] = {}
+        self._worker_threads: Dict[int, Set[str]] = {}
+        self._busy_ops: Dict[int, int] = {}
+        self._active_turns: Dict[int, Set[str]] = {}
+        self._finished_turns: Dict[int, Set[str]] = {}
+        self._compact_seq: Dict[int, int] = {}
+        self._persisted_workers: Set[int] = set()
+        self._release_tasks: Dict[int, asyncio.Task] = {}
+        self._closing: Dict[int, asyncio.Future] = {}
+        self._standby: Optional[CodexAppServerBridge] = None
+        self._standby_lock = asyncio.Lock()
+        self._standby_task: Optional[asyncio.Task] = None
+        self._thread_locks: Dict[str, asyncio.Lock] = {}
+        self._worker_locks: Dict[int, asyncio.Lock] = {}
+        self._next_worker_id = 1
+
+    def _alloc_worker(self) -> CodexAppServerBridge:
+        wid = self._next_worker_id
+        self._next_worker_id += 1
+        w = CodexAppServerBridge(primary=self.primary, worker_id=wid)
+        w.on_notification = self._on_notification
+        w.on_approval_resolved = self._on_approval_resolved
+        w.on_disconnected = self._on_disconnected
+        self._worker_threads[wid] = set()
+        self._busy_ops[wid] = 0
+        self._active_turns[wid] = set()
+        self._finished_turns[wid] = set()
+        self._compact_seq[wid] = 0
+        self._worker_locks[wid] = asyncio.Lock()
+        return w
+
+    def _worker_lock(self, worker: CodexAppServerBridge) -> asyncio.Lock:
+        return self._worker_locks.setdefault(worker.worker_id, asyncio.Lock())
+
+    def _thread_lock(self, thread_id: Optional[str]) -> asyncio.Lock:
+        key = thread_id or "__new__"
+        lock = self._thread_locks.get(key)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._thread_locks[key] = lock
+        return lock
+
+    async def ensure_standby(self):
+        async with self._standby_lock:
+            if (self._standby and self._standby.initialized and
+                    self._standby.proc and self._standby.proc.returncode is None):
+                return
+            w = self._alloc_worker()
+            try:
+                await w.start()
+                self._standby = w
+            except BaseException:
+                await w._cleanup_proc()
+                raise
+
+    def _schedule_standby(self):
+        if not self._standby_task or self._standby_task.done():
+            self._standby_task = asyncio.create_task(self.ensure_standby())
+
+    async def _pop_or_start_worker(self) -> CodexAppServerBridge:
+        w: Optional[CodexAppServerBridge] = None
+        async with self._standby_lock:
+            cand = self._standby
+            if cand and cand.initialized and cand.proc and cand.proc.returncode is None:
+                self._standby = None
+                w = cand
+        if w is None:
+            w = self._alloc_worker()
+            try:
+                await w.start()
+            except BaseException:
+                await w._cleanup_proc()
+                raise
+        self._schedule_standby()
+        return w
+
+    def get(self, thread_id: str) -> Optional[CodexAppServerBridge]:
+        w = self.workers.get(thread_id)
+        if w and w.worker_id not in self._closing and w.initialized and w.proc and w.proc.returncode is None:
+            return w
+        if w and w.worker_id not in self._closing:
+            asyncio.create_task(self._close_worker(w))
+        return None
+
+    def bind(self, worker: CodexAppServerBridge, thread_id: str, old_thread_id: Optional[str] = None):
+        wid = worker.worker_id
+        if old_thread_id and old_thread_id != thread_id and self.workers.get(old_thread_id) is worker:
+            self.workers.pop(old_thread_id, None)
+            self._worker_threads.get(wid, set()).discard(old_thread_id)
+        self.workers[thread_id] = worker
+        self._worker_threads.setdefault(wid, set()).add(thread_id)
+
+    def _cancel_release(self, wid: int):
+        task = self._release_tasks.pop(wid, None)
+        if task and not task.done() and task is not asyncio.current_task():
+            task.cancel()
+
+    def _worker_has_approvals(self, worker: CodexAppServerBridge) -> bool:
+        return any(owner is worker for owner in self.primary._approval_owners.values())
+
+    def mark_turn_started(self, worker: CodexAppServerBridge, turn_id: Optional[str]):
+        wid = worker.worker_id
+        self._persisted_workers.add(wid)
+        if not turn_id:
+            return
+        if turn_id in self._finished_turns.get(wid, set()):
+            return
+        self._cancel_release(wid)
+        self._active_turns.setdefault(wid, set()).add(turn_id)
+
+    def mark_compacting(self, worker: CodexAppServerBridge, thread_id: str, before_seq: int):
+        wid = worker.worker_id
+        self._persisted_workers.add(wid)
+        if self._compact_seq.get(wid, 0) > before_seq:
+            return
+        self._cancel_release(wid)
+        self._active_turns.setdefault(wid, set()).add(f"compact:{thread_id}")
+
+    def _on_notification(self, worker: CodexAppServerBridge, method: str, params: Dict[str, Any]):
+        wid = worker.worker_id
+        if wid in self._closing:
+            return
+        tid = params.get("threadId") or (params.get("thread") or {}).get("id")
+        if method == "turn/started":
+            turn_id = (params.get("turn") or {}).get("id") or params.get("turnId")
+            self.mark_turn_started(worker, turn_id)
+        elif method in ("turn/completed", "turn/aborted", "turn/failed"):
+            self._persisted_workers.add(wid)
+            turn_id = (params.get("turn") or {}).get("id") or params.get("turnId")
+            active = self._active_turns.setdefault(wid, set())
+            if turn_id:
+                self._finished_turns.setdefault(wid, set()).add(turn_id)
+                active.discard(turn_id)
+            else:
+                active.clear()
+            if tid:
+                active.discard(f"compact:{tid}")
+            self._maybe_schedule_release(worker)
+        elif method == "thread/compacted":
+            self._persisted_workers.add(wid)
+            self._compact_seq[wid] = self._compact_seq.get(wid, 0) + 1
+            if tid:
+                self._active_turns.setdefault(wid, set()).discard(f"compact:{tid}")
+            self._maybe_schedule_release(worker)
+        elif method == "error" and not params.get("willRetry", False):
+            turn_id = params.get("turnId") or (params.get("turn") or {}).get("id")
+            active = self._active_turns.setdefault(wid, set())
+            if turn_id:
+                self._finished_turns.setdefault(wid, set()).add(turn_id)
+                active.discard(turn_id)
+            else:
+                active.clear()
+            if tid:
+                active.discard(f"compact:{tid}")
+            self._maybe_schedule_release(worker)
+
+    def _on_approval_resolved(self, worker: CodexAppServerBridge, _req_key: str):
+        self._maybe_schedule_release(worker)
+
+    def _on_disconnected(self, worker: CodexAppServerBridge):
+        if worker.worker_id not in self._closing:
+            asyncio.create_task(self._close_worker(worker))
+
+    def _maybe_schedule_release(self, worker: CodexAppServerBridge, delay: Optional[float] = None):
+        wid = worker.worker_id
+        if wid in self._closing:
+            return
+        if self._busy_ops.get(wid, 0) > 0:
+            return
+        if self._active_turns.get(wid):
+            return
+        if self._worker_has_approvals(worker):
+            return
+        if delay is None:
+            delay = self.POST_TURN_RELEASE_DELAY if wid in self._persisted_workers else self.DRAFT_IDLE_TTL
+        self._cancel_release(wid)
+        self._release_tasks[wid] = asyncio.create_task(self._delayed_release(worker, delay))
+
+    async def _delayed_release(self, worker: CodexAppServerBridge, delay: float):
+        try:
+            await asyncio.sleep(delay)
+        except asyncio.CancelledError:
+            return
+        wid = worker.worker_id
+        if (self._busy_ops.get(wid, 0) > 0 or self._active_turns.get(wid) or
+                self._worker_has_approvals(worker)):
+            return
+        await self._close_worker(worker)
+
+    async def _close_worker(self, worker: CodexAppServerBridge):
+        wid = worker.worker_id
+        existing_close = self._closing.get(wid)
+        if existing_close and not existing_close.done():
+            await asyncio.shield(existing_close)
+            return
+        self._cancel_release(wid)
+        fut = asyncio.get_running_loop().create_future()
+        self._closing[wid] = fut
+        try:
+            for tid in list(self._worker_threads.get(wid, set())):
+                if self.workers.get(tid) is worker:
+                    self.workers.pop(tid, None)
+            await worker._cleanup_proc()
+        finally:
+            self._worker_threads.pop(wid, None)
+            self._busy_ops.pop(wid, None)
+            self._active_turns.pop(wid, None)
+            self._finished_turns.pop(wid, None)
+            self._compact_seq.pop(wid, None)
+            self._worker_locks.pop(wid, None)
+            self._persisted_workers.discard(wid)
+            self._closing.pop(wid, None)
+            if not fut.done():
+                fut.set_result(None)
+
+    async def _prune_draft_workers(self):
+        drafts: List[CodexAppServerBridge] = []
+        seen: Set[int] = set()
+        for w in list(self.workers.values()):
+            wid = w.worker_id
+            if wid in seen or wid in self._persisted_workers or wid in self._closing:
+                continue
+            seen.add(wid)
+            if self._busy_ops.get(wid, 0) == 0 and not self._active_turns.get(wid):
+                drafts.append(w)
+        while len(drafts) >= self.MAX_DRAFT_WORKERS:
+            await self._close_worker(drafts.pop(0))
+
+    @asynccontextmanager
+    async def session(self, thread_id: Optional[str] = None, mark_persisted: bool = False):
+        thread_lock = self._thread_lock(thread_id)
+        await thread_lock.acquire()
+        worker: Optional[CodexAppServerBridge] = None
+        wid: Optional[int] = None
+        worker_lock: Optional[asyncio.Lock] = None
+        worker_lock_acquired = False
+        try:
+            if thread_id:
+                existing = self.workers.get(thread_id)
+                if existing:
+                    wid = existing.worker_id
+                    if wid in self._closing:
+                        await asyncio.shield(self._closing[wid])
+                    elif existing.initialized and existing.proc and existing.proc.returncode is None:
+                        self._cancel_release(wid)
+                        worker = existing
+                    else:
+                        await self._close_worker(existing)
+            if worker is None:
+                if thread_id is None:
+                    await self._prune_draft_workers()
+                worker = await self._pop_or_start_worker()
+                if thread_id:
+                    self.bind(worker, thread_id)
+            wid = worker.worker_id
+            worker_lock = self._worker_lock(worker)
+            await worker_lock.acquire()
+            worker_lock_acquired = True
+            self._cancel_release(wid)
+            self._busy_ops[wid] = self._busy_ops.get(wid, 0) + 1
+            if mark_persisted:
+                self._persisted_workers.add(wid)
+            sess = _WorkerSession(self, worker, thread_id)
+            yield sess
+        finally:
+            if worker is not None and wid is not None:
+                self._busy_ops[wid] = max(0, self._busy_ops.get(wid, 1) - 1)
+                self._maybe_schedule_release(worker)
+            if worker_lock_acquired and worker_lock is not None:
+                worker_lock.release()
+            thread_lock.release()
+
+    async def release_thread(self, thread_id: str) -> bool:
+        async with self._thread_lock(thread_id):
+            worker = self.workers.get(thread_id)
+            if not worker:
+                return False
+            wid = worker.worker_id
+            if self._active_turns.get(wid) or self._busy_ops.get(wid, 0) > 0:
+                return False
+            await self._close_worker(worker)
+            return True
+
+    async def release_all(self):
+        standby_task = self._standby_task
+        self._standby_task = None
+        if standby_task and not standby_task.done():
+            standby_task.cancel()
+        standby = self._standby
+        self._standby = None
+        workers = {id(w): w for w in self.workers.values()}.values()
+        tasks = [self._close_worker(w) for w in workers]
+        if standby is not None:
+            tasks.append(standby._cleanup_proc())
+        if standby_task is not None:
+            tasks.append(asyncio.gather(standby_task, return_exceptions=True))
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
 
 
 class TunnelManager:
@@ -851,6 +1377,7 @@ class RolloutWatcher:
 
 
 bridge = CodexAppServerBridge()
+worker_pool = ThreadWorkerPool(bridge)
 tunnel = TunnelManager()
 watcher = RolloutWatcher(bridge)
 
@@ -1039,6 +1566,7 @@ async def on_startup():
     ensure_proxy_running()
     await bridge.start()
     watcher.start()
+    worker_pool._schedule_standby()
     asyncio.create_task(_prewarm_loop())
     if os.environ.get("CODEX_REMOTE_TUNNEL") == "1":
         asyncio.create_task(tunnel.start(DEFAULT_PORT))
@@ -1049,6 +1577,7 @@ async def on_shutdown():
     if watcher.task:
         watcher.task.cancel()
     await tunnel.stop()
+    await worker_pool.release_all()
     await bridge._cleanup_proc()
 
 
@@ -1503,6 +2032,13 @@ async def api_thread_read(thread_id: str, request: Request):
 
 
 async def _read_thread(thread_id: str):
+    active_worker = worker_pool.get(thread_id)
+    if active_worker is not None:
+        res = await active_worker.request("thread/read", {"threadId": thread_id, "includeTurns": True})
+        thread = res.get("thread", {})
+        if thread.get("path"):
+            watcher.watch(thread_id, thread["path"])
+        return {"thread": thread}
     ckey = f"thread:{thread_id}"
     cached = _FAST_CACHE.get(ckey)
     w_path = (watcher.watched_threads.get(thread_id) or {}).get("path")
@@ -1536,21 +2072,25 @@ async def api_thread_new(request: Request):
     }
     if model:
         params["model"] = model
-    res = await bridge.request("thread/start", params)
-    thread = res.get("thread", {})
-    if thread.get("path"):
-        watcher.watch(thread["id"], thread["path"])
-    return res
+    async with worker_pool.session(None, mark_persisted=False) as sess:
+        res = await sess.worker.request("thread/start", params)
+        thread = res.get("thread", {})
+        if thread.get("id"):
+            sess.rebind(thread["id"])
+        if thread.get("path"):
+            watcher.watch(thread["id"], thread["path"])
+        return res
 
 
 async def _ensure_writable_thread(
+    worker: CodexAppServerBridge,
     thread_id: str,
     approval_policy: Optional[str] = None,
     model: Optional[str] = None,
 ) -> tuple[str, Optional[Dict[str, Any]]]:
-    """Ensure thread is loaded & writable in our app-server, or auto-fork if Desktop holds the lock."""
+    """Ensure thread is loaded & writable in our isolated worker, or auto-fork if Desktop holds the lock."""
     try:
-        loaded = await bridge.request("thread/loaded/list", {}, timeout=5.0)
+        loaded = await worker.request("thread/loaded/list", {}, timeout=5.0)
         if thread_id in (loaded or {}).get("data", []):
             return thread_id, None
     except Exception:
@@ -1563,13 +2103,34 @@ async def _ensure_writable_thread(
     if model:
         resume_params["model"] = model
     try:
-        resumed = await bridge.request("thread/resume", resume_params, timeout=30.0)
+        resumed = await worker.request("thread/resume", resume_params, timeout=30.0)
         thread_obj = resumed.get("thread", {})
         if thread_obj.get("path"):
             watcher.watch(thread_id, thread_obj["path"])
         return thread_id, None
     except RuntimeError as e:
-        if "active writer" not in str(e).lower():
+        err_l = str(e).lower()
+        if "no rollout found" in err_l:
+            start_params: Dict[str, Any] = {
+                "cwd": str(Path.home()),
+                "approvalPolicy": approval_policy or "never",
+                "sandbox": "danger-full-access" if (approval_policy or "never") == "never" else "workspace-write",
+                "sessionStartSource": "startup",
+            }
+            if model:
+                start_params["model"] = model
+            started = await worker.request("thread/start", start_params, timeout=30.0)
+            new_thread = started.get("thread", {})
+            active_tid = new_thread.get("id") or thread_id
+            if new_thread.get("path"):
+                watcher.watch(active_tid, new_thread["path"])
+            await bridge.broadcast({
+                "type": "thread_forked_live",
+                "originalThreadId": thread_id,
+                "thread": new_thread,
+            })
+            return active_tid, new_thread
+        if "active writer" not in err_l:
             raise
         fork_params: Dict[str, Any] = {"threadId": thread_id}
         if approval_policy:
@@ -1577,7 +2138,7 @@ async def _ensure_writable_thread(
             fork_params["sandbox"] = "danger-full-access" if approval_policy == "never" else "workspace-write"
         if model:
             fork_params["model"] = model
-        forked = await bridge.request("thread/fork", fork_params, timeout=30.0)
+        forked = await worker.request("thread/fork", fork_params, timeout=30.0)
         forked_thread = forked.get("thread", {})
         active_tid = forked_thread.get("id") or thread_id
         if forked_thread.get("path"):
@@ -1590,6 +2151,66 @@ async def _ensure_writable_thread(
         return active_tid, forked_thread
 
 
+async def _desktop_collaboration_modes() -> Dict[str, Any]:
+    cached = _FAST_CACHE.get("desktop_collaboration_modes")
+    if cached and time.monotonic() - cached["ts"] < 30:
+        return cached["val"]
+
+    async def load():
+        try:
+            result = await bridge.request("collaborationMode/list", {}, timeout=8.0)
+        except (RuntimeError, TimeoutError) as exc:
+            return {"supported": False, "modes": [], "detail": str(exc)}
+        modes = []
+        for mode in result.get("data", []):
+            if isinstance(mode, dict) and mode.get("mode") in ("plan", "default") and not any(m["mode"] == mode["mode"] for m in modes):
+                modes.append({"mode": mode["mode"], "name": mode.get("name") or mode["mode"].title(),
+                              "model": mode.get("model"), "reasoningEffort": mode.get("reasoning_effort")})
+        payload = {"supported": bool(modes), "modes": modes}
+        _FAST_CACHE["desktop_collaboration_modes"] = {"val": payload, "ts": time.monotonic()}
+        return payload
+
+    return await _singleflight("desktop_collaboration_modes", load)
+
+
+@app.get("/api/desktop-controls")
+async def api_desktop_controls(request: Request):
+    require_auth(request)
+    return {"collaboration": await _desktop_collaboration_modes(),
+            "permissionRequests": {"method": "item/permissions/requestApproval", "scopes": ["turn", "session"],
+                                   "grants": "exact-request-or-empty"}}
+
+
+@app.get("/api/desktop-controls/search")
+async def api_desktop_search(request: Request):
+    require_auth(request)
+    term = (request.query_params.get("q") or "").strip()
+    if not term or len(term) > 1000:
+        raise HTTPException(status_code=400, detail="Enter a search query of 1–1000 characters")
+    params = {"searchTerm": term, "limit": 30, "archived": request.query_params.get("archived") == "true"}
+    cursor = request.query_params.get("cursor")
+    if cursor:
+        params["cursor"] = cursor
+    # No silent title-only fallback: thread/search returns transcript snippets.
+    try:
+        return await bridge.request("thread/search", params, timeout=15.0)
+    except RuntimeError as exc:
+        raise HTTPException(status_code=409, detail=f"Conversation search is unavailable: {exc}")
+
+
+@app.get("/api/threads/{thread_id}/desktop-context")
+async def api_desktop_context(thread_id: str, request: Request):
+    require_auth(request)
+    result = await bridge.request("thread/read", {"threadId": thread_id, "includeTurns": True}, timeout=12.0)
+    thread = result.get("thread") or {}
+    active = next((t.get("id") for t in reversed(thread.get("turns") or []) if t.get("status") == "inProgress"), None)
+    observed = bridge.token_usage.get(thread_id)
+    return {"threadId": thread_id, "activeTurnId": active, "status": thread.get("status"),
+            "canAcceptDirectInput": thread.get("canAcceptDirectInput"), "model": thread.get("model"),
+            "reasoningEffort": thread.get("reasoningEffort"), "cwd": thread.get("cwd"),
+            "usage": observed, "usageAvailable": observed is not None}
+
+
 @app.post("/api/threads/{thread_id}/send")
 async def api_thread_send(thread_id: str, request: Request):
     require_auth(request)
@@ -1598,7 +2219,13 @@ async def api_thread_send(thread_id: str, request: Request):
     attachments = body.get("attachments") or []
     if not isinstance(attachments, list) or any(not isinstance(att, dict) for att in attachments):
         raise HTTPException(status_code=400, detail="attachments must be a list of objects")
-    plan_mode = bool(body.get("planMode"))
+    if "planMode" in body and type(body["planMode"]) is not bool:
+        raise HTTPException(status_code=400, detail="planMode must be boolean")
+    collaboration_mode = body.get("collaborationMode")
+    if collaboration_mode is None and "planMode" in body:
+        collaboration_mode = "plan" if body["planMode"] else "default"
+    if collaboration_mode is not None and collaboration_mode not in ("plan", "default"):
+        raise HTTPException(status_code=400, detail="Choose a discovered plan or default collaboration mode")
     if not text and not attachments:
         raise HTTPException(status_code=400, detail="Message text cannot be empty")
     model = body.get("model") or None
@@ -1607,8 +2234,6 @@ async def api_thread_send(thread_id: str, request: Request):
     steer_turn_id = body.get("activeTurnId") or None
 
     user_input: List[Dict[str, Any]] = []
-    if plan_mode and text:
-        text = "[PLAN MODE — Analyze and present a clear implementation plan before making edits.]\n\n" + text
     if text:
         user_input.append({"type": "text", "text": text, "text_elements": []})
     for att in attachments:
@@ -1622,40 +2247,82 @@ async def api_thread_send(thread_id: str, request: Request):
         else:
             raise HTTPException(status_code=400, detail="Unsupported or incomplete attachment")
 
-    active_tid, forked_thread = await _ensure_writable_thread(thread_id, approval_policy, model)
-    if forked_thread:
-        steer_turn_id = None
-
-    if steer_turn_id and steer_turn_id not in ("pending", "desktop-live", "review-live"):
+    if body.get("steerOnly") is True:
+        # Do not resume/fork/start when a user explicitly targets a running agent.
+        # An app-server owned by another client may refuse; surface that refusal.
+        if not isinstance(steer_turn_id, str) or steer_turn_id in ("pending", "desktop-live", "review-live", ""):
+            raise HTTPException(status_code=400, detail="A real active turn ID is required to steer")
         try:
-            steer_res = await bridge.request(
-                "turn/steer",
-                {"threadId": active_tid, "expectedTurnId": steer_turn_id, "input": user_input},
-                timeout=20.0,
-            )
-            return {"mode": "steer", **steer_res}
-        except RuntimeError:
-            pass
+            target_bridge = worker_pool.get(thread_id) or bridge
+            result = await target_bridge.request("turn/steer", {
+                "threadId": thread_id, "expectedTurnId": steer_turn_id, "input": user_input,
+            }, timeout=20.0)
+        except RuntimeError as exc:
+            raise HTTPException(status_code=409, detail=f"Could not steer this active turn: {exc}")
+        return {"mode": "steer", **result}
 
-    turn_params: Dict[str, Any] = {
-        "threadId": active_tid,
-        "input": user_input,
-        "approvalPolicy": approval_policy,
-        # A loaded Desktop thread can keep its previous sandbox. Specify the
-        # requested mode at turn start so approval UI changes have real effect.
-        "sandboxPolicy": ({"type": "dangerFullAccess"} if approval_policy == "never" else
-                          {"type": "workspaceWrite", "networkAccess": False}),
-    }
-    if model:
-        turn_params["model"] = model
-    if effort:
-        turn_params["effort"] = effort
-    turn_res = await bridge.request("turn/start", turn_params, timeout=30.0)
-    resp: Dict[str, Any] = {"mode": "forked_start" if forked_thread else "start", **turn_res}
-    if forked_thread:
-        resp["forkedThread"] = forked_thread
-        resp["originalThreadId"] = thread_id
-    return resp
+    mode_settings = None
+    if collaboration_mode is not None:
+        discovered = await _desktop_collaboration_modes()
+        preset = next((m for m in discovered["modes"] if m["mode"] == collaboration_mode), None)
+        if preset is None:
+            # Older servers may not advertise collaboration modes. Ordinary sends
+            # still work, but a requested Plan mode must never become a prompt hack.
+            if collaboration_mode == "plan" or "collaborationMode" in body:
+                raise HTTPException(status_code=409, detail=discovered.get("detail") or "Collaboration mode is unavailable")
+        else:
+            mode_model = model or preset.get("model")
+            if not mode_model:
+                config = await bridge.request("config/read", {}, timeout=8.0)
+                mode_model = (config.get("config") or {}).get("model")
+            if not isinstance(mode_model, str) or not mode_model:
+                raise HTTPException(status_code=409, detail="Select a model before changing collaboration mode")
+            mode_settings = {"mode": collaboration_mode, "settings": {
+                "model": mode_model, "reasoning_effort": effort or preset.get("reasoningEffort"),
+                "developer_instructions": None,
+            }}
+
+    async with worker_pool.session(thread_id, mark_persisted=True) as sess:
+        active_tid, forked_thread = await _ensure_writable_thread(sess.worker, thread_id, approval_policy, model)
+        if active_tid != thread_id:
+            sess.rebind(active_tid)
+        if forked_thread:
+            steer_turn_id = None
+
+        if steer_turn_id and steer_turn_id not in ("pending", "desktop-live", "review-live"):
+            try:
+                steer_res = await sess.worker.request(
+                    "turn/steer",
+                    {"threadId": active_tid, "expectedTurnId": steer_turn_id, "input": user_input},
+                    timeout=20.0,
+                )
+                return {"mode": "steer", **steer_res}
+            except RuntimeError:
+                pass
+
+        turn_params: Dict[str, Any] = {
+            "threadId": active_tid,
+            "input": user_input,
+            "approvalPolicy": approval_policy,
+            # A loaded Desktop thread can keep its previous sandbox. Specify the
+            # requested mode at turn start so approval UI changes have real effect.
+            "sandboxPolicy": ({"type": "dangerFullAccess"} if approval_policy == "never" else
+                              {"type": "workspaceWrite", "networkAccess": False}),
+        }
+        if model:
+            turn_params["model"] = model
+        if effort:
+            turn_params["effort"] = effort
+        if mode_settings:
+            turn_params["collaborationMode"] = mode_settings
+        turn_res = await sess.worker.request("turn/start", turn_params, timeout=30.0)
+        turn_id = (turn_res.get("turn") or {}).get("id") or turn_res.get("turnId")
+        sess.mark_turn_started(turn_id)
+        resp: Dict[str, Any] = {"mode": "forked_start" if forked_thread else "start", **turn_res}
+        if forked_thread:
+            resp["forkedThread"] = forked_thread
+            resp["originalThreadId"] = thread_id
+        return resp
 
 
 @app.post("/api/threads/{thread_id}/fork")
@@ -1665,11 +2332,14 @@ async def api_thread_fork(thread_id: str, request: Request):
     params: Dict[str, Any] = {"threadId": thread_id}
     if body.get("approvalPolicy"):
         params["approvalPolicy"] = body["approvalPolicy"]
-    res = await bridge.request("thread/fork", params, timeout=20.0)
-    th = res.get("thread", {})
-    if th.get("path"):
-        watcher.watch(th["id"], th["path"])
-    return res
+    async with worker_pool.session(None, mark_persisted=True) as sess:
+        res = await sess.worker.request("thread/fork", params, timeout=20.0)
+        th = res.get("thread", {})
+        if th.get("id"):
+            sess.rebind(th["id"])
+        if th.get("path"):
+            watcher.watch(th["id"], th["path"])
+        return res
 
 
 @app.post("/api/threads/{thread_id}/rename")
@@ -1688,6 +2358,7 @@ async def api_thread_rename(thread_id: str, request: Request):
 @app.post("/api/threads/{thread_id}/archive")
 async def api_thread_archive(thread_id: str, request: Request):
     require_auth(request)
+    await worker_pool.release_thread(thread_id)
     res = await bridge.request("thread/archive", {"threadId": thread_id}, timeout=10.0)
     _FAST_CACHE.pop("threads_base", None)
     await bridge.broadcast({"type": "threads_changed"})
@@ -1697,6 +2368,7 @@ async def api_thread_archive(thread_id: str, request: Request):
 @app.post("/api/threads/{thread_id}/delete")
 async def api_thread_delete(thread_id: str, request: Request):
     require_auth(request)
+    await worker_pool.release_thread(thread_id)
     res = await bridge.request("thread/delete", {"threadId": thread_id}, timeout=15.0)
     _FAST_CACHE.pop("threads_base", None)
     await bridge.broadcast({"type": "threads_changed"})
@@ -1874,8 +2546,9 @@ async def api_thread_revert(thread_id: str, request: Request):
     before_turn_id = body.get("beforeTurnId")
     if not before_turn_id:
         raise HTTPException(status_code=400, detail="beforeTurnId required")
-    res = await bridge.request("thread/revert", {"threadId": thread_id, "beforeTurnId": before_turn_id}, timeout=20.0)
-    return {"ok": True, "result": res}
+    async with worker_pool.session(thread_id, mark_persisted=True) as sess:
+        res = await sess.worker.request("thread/revert", {"threadId": thread_id, "beforeTurnId": before_turn_id}, timeout=20.0)
+        return {"ok": True, "result": res}
 
 
 @app.post("/api/threads/{thread_id}/review")
@@ -1883,9 +2556,14 @@ async def api_thread_review(thread_id: str, request: Request):
     require_auth(request)
     body = await request.json() if request.headers.get("content-length", "0") != "0" else {}
     target = body.get("target") or {"type": "uncommittedChanges"}
-    active_tid, forked_thread = await _ensure_writable_thread(thread_id)
-    res = await bridge.request("review/start", {"threadId": active_tid, "target": target, "delivery": "inline"}, timeout=30.0)
-    return {"ok": True, "result": res, "forkedThread": forked_thread}
+    async with worker_pool.session(thread_id, mark_persisted=True) as sess:
+        active_tid, forked_thread = await _ensure_writable_thread(sess.worker, thread_id)
+        if active_tid != thread_id:
+            sess.rebind(active_tid)
+        res = await sess.worker.request("review/start", {"threadId": active_tid, "target": target, "delivery": "inline"}, timeout=30.0)
+        turn_id = (res.get("turn") or {}).get("id")
+        sess.mark_turn_started(turn_id)
+        return {"ok": True, "result": res, "forkedThread": forked_thread}
 
 
 def _count_diff_lines(diff_text: str) -> tuple[int, int]:
@@ -2049,9 +2727,7 @@ async def api_thread_git_action(thread_id: str, request: Request):
     return {"ok": rc == 0, "output": out}
 
 
-@app.get("/api/threads/{thread_id}/subagents")
-def api_thread_subagents(thread_id: str, request: Request):
-    require_auth(request)
+def _read_subagent_rows(thread_id: str):
     db_path = CODEX_HOME / "state_5.sqlite"
     rows: List[Dict[str, Any]] = []
     if db_path.exists():
@@ -2072,6 +2748,8 @@ def api_thread_subagents(thread_id: str, request: Request):
                     src = json.loads(r["source"] or "{}").get("subagent", {}).get("thread_spawn", {})
                 except Exception:
                     pass
+                if src.get("parent_thread_id") != thread_id:
+                    continue
                 c_ms = r["created_at_ms"] or ((r["created_at"] or 0) * 1000)
                 u_ms = r["updated_at_ms"] or ((r["updated_at"] or 0) * 1000)
                 rows.append({
@@ -2093,6 +2771,31 @@ def api_thread_subagents(thread_id: str, request: Request):
         except Exception:
             pass
     return {"subagents": rows}
+
+
+@app.get("/api/threads/{thread_id}/subagents")
+async def api_thread_subagents(thread_id: str, request: Request):
+    require_auth(request)
+    try:
+        result = await bridge.request("thread/list", {"parentThreadId": thread_id, "limit": 100,
+                                      "sourceKinds": ["subAgentThreadSpawn"], "sortKey": "updated_at"}, timeout=10.0)
+    except RuntimeError as exc:
+        # Compatibility for older protocol versions. This fallback only reads.
+        rows = await asyncio.to_thread(_read_subagent_rows, thread_id)
+        return {**rows, "source": "local-index", "detail": str(exc), "nextCursor": None}
+    rows = []
+    for thread in result.get("data", []):
+        source = thread.get("source") or {}
+        spawn = (source.get("subagent") or {}).get("thread_spawn") or {} if isinstance(source, dict) else {}
+        status = thread.get("status") or {}
+        rows.append({"id": thread.get("id"), "agentPath": spawn.get("agent_path") or "/root/subagent",
+                     "nickname": thread.get("agentNickname") or spawn.get("agent_nickname"),
+                     "role": thread.get("agentRole") or spawn.get("agent_role"), "model": thread.get("model"),
+                     "effort": thread.get("reasoningEffort"), "status": status,
+                     "canAcceptDirectInput": thread.get("canAcceptDirectInput"),
+                     "live": status.get("type") == "active", "createdAt": thread.get("createdAt"),
+                     "updatedAt": thread.get("updatedAt")})
+    return {"subagents": rows, "source": "app-server", "nextCursor": result.get("nextCursor")}
 
 
 @app.get("/api/settings")
@@ -2181,9 +2884,12 @@ async def api_thread_shell(thread_id: str, request: Request):
     cmd = (body.get("command") or "").strip()
     if not cmd:
         raise HTTPException(status_code=400, detail="Command required")
-    active_tid, forked_thread = await _ensure_writable_thread(thread_id)
-    res = await bridge.request("thread/shellCommand", {"threadId": active_tid, "command": cmd, "timeoutMs": 60000}, timeout=65.0)
-    return {"ok": True, "result": res, "forkedThread": forked_thread}
+    async with worker_pool.session(thread_id, mark_persisted=True) as sess:
+        active_tid, forked_thread = await _ensure_writable_thread(sess.worker, thread_id)
+        if active_tid != thread_id:
+            sess.rebind(active_tid)
+        res = await sess.worker.request("thread/shellCommand", {"threadId": active_tid, "command": cmd, "timeoutMs": 60000}, timeout=65.0)
+        return {"ok": True, "result": res, "forkedThread": forked_thread}
 
 
 @app.post("/api/threads/{thread_id}/interrupt")
@@ -2193,8 +2899,12 @@ async def api_thread_interrupt(thread_id: str, request: Request):
     turn_id = body.get("turnId")
     if turn_id in ("pending", "desktop-live", "review-live", ""):
         turn_id = None
+    target_bridge = worker_pool.get(thread_id) or bridge
+    if not turn_id and target_bridge is not bridge:
+        active_turns = worker_pool._active_turns.get(target_bridge.worker_id) or set()
+        turn_id = next((t for t in active_turns if not t.startswith("compact:")), None)
     if not turn_id:
-        tr = await bridge.request("thread/read", {"threadId": thread_id, "includeTurns": True})
+        tr = await target_bridge.request("thread/read", {"threadId": thread_id, "includeTurns": True})
         turns = tr.get("thread", {}).get("turns", [])
         for t in reversed(turns):
             if t.get("status") == "inProgress":
@@ -2202,16 +2912,34 @@ async def api_thread_interrupt(thread_id: str, request: Request):
                 break
     if not turn_id:
         return {"ok": False, "detail": "No active turn to interrupt"}
-    res = await bridge.request("turn/interrupt", {"threadId": thread_id, "turnId": turn_id})
-    return {"ok": True, "result": res}
+    try:
+        res = await target_bridge.request("turn/interrupt", {"threadId": thread_id, "turnId": turn_id})
+        return {"ok": True, "result": res}
+    except RuntimeError as e:
+        if target_bridge is not bridge and "no active turn" in str(e).lower():
+            worker_pool._active_turns.get(target_bridge.worker_id, set()).clear()
+            worker_pool._maybe_schedule_release(target_bridge)
+        raise
 
 
 @app.post("/api/threads/{thread_id}/compact")
 async def api_thread_compact(thread_id: str, request: Request):
     require_auth(request)
-    active_tid, forked_thread = await _ensure_writable_thread(thread_id)
-    res = await bridge.request("thread/compact/start", {"threadId": active_tid}, timeout=30.0)
-    return {"ok": True, "result": res, "forkedThread": forked_thread}
+    async with worker_pool.session(thread_id, mark_persisted=True) as sess:
+        before_seq = sess.compact_seq()
+        active_tid, forked_thread = await _ensure_writable_thread(sess.worker, thread_id)
+        if active_tid != thread_id:
+            sess.rebind(active_tid)
+        res = await sess.worker.request("thread/compact/start", {"threadId": active_tid}, timeout=30.0)
+        sess.mark_compacting(active_tid, before_seq)
+        return {"ok": True, "result": res, "forkedThread": forked_thread}
+
+
+@app.post("/api/threads/{thread_id}/release")
+async def api_thread_release(thread_id: str, request: Request):
+    require_auth(request)
+    released = await worker_pool.release_thread(thread_id)
+    return {"ok": True, "released": released}
 
 
 @app.post("/api/approvals/{request_id}")

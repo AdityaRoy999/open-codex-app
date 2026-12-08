@@ -1,0 +1,204 @@
+/* Image markup is isolated from the host application's button and modal styles. */
+.cim-overlay,
+.cim-overlay * { box-sizing: border-box; }
+.cim-overlay [hidden],
+.cim-overlay[hidden] { display: none !important; }
+.cim-overlay {
+  --cim-bg: #171719;
+  --cim-panel: #202023;
+  --cim-line: #3b3b40;
+  --cim-text: #f5f5f5;
+  --cim-muted: #b4b4bd;
+  position: fixed;
+  inset: 0;
+  height: var(--app-height, 100dvh);
+  z-index: 10000;
+  display: grid;
+  place-items: center;
+  padding: 24px;
+  background: rgb(0 0 0 / 72%);
+  color: var(--cim-text);
+  font-family: var(--font-sans, system-ui, sans-serif);
+  font-size: 14px;
+  line-height: 1.4;
+  color-scheme: dark;
+  overscroll-behavior: contain;
+}
+.cim-dialog {
+  display: flex;
+  flex-direction: column;
+  width: min(1100px, 100%);
+  height: min(920px, 100%);
+  max-height: 100%;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+  border: 1px solid var(--cim-line);
+  border-radius: 20px;
+  background: var(--cim-bg);
+  animation: cim-enter 260ms var(--spring-ease, cubic-bezier(.2, .8, .2, 1));
+}
+.cim-header {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-shrink: 0;
+  padding: 12px 16px;
+  border-bottom: 1px solid var(--cim-line);
+}
+.cim-heading { flex: 1; min-width: 0; text-align: center; }
+.cim-heading h2 { margin: 0; font-size: 16px; font-weight: 600; line-height: 1.4; }
+.cim-filename {
+  margin: 2px 0 0;
+  overflow: hidden;
+  color: var(--cim-muted);
+  font-size: 12px;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.cim-overlay .cim-button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-width: 44px;
+  min-height: 44px;
+  margin: 0;
+  padding: 8px 12px;
+  border: 1px solid transparent;
+  border-radius: 10px;
+  background: transparent;
+  color: var(--cim-text);
+  font: inherit;
+  font-weight: 500;
+  line-height: 1.2;
+  text-align: center;
+  text-transform: none;
+  letter-spacing: normal;
+  white-space: nowrap;
+  cursor: pointer;
+  touch-action: manipulation;
+  transition: background-color 180ms var(--spring-ease, ease-out), transform 180ms var(--spring-ease, ease-out);
+}
+.cim-overlay .cim-button:disabled { opacity: .4; cursor: default; }
+.cim-overlay .cim-button[aria-pressed="true"] { border-color: #d5d5db; background: #37373c; }
+.cim-overlay .cim-primary { background: #f5f5f5; color: #171719; }
+.cim-overlay .cim-button:active:not(:disabled) { transform: scale(.96); }
+.cim-overlay :is(button, select, canvas):focus-visible,
+.cim-dialog:focus-visible { outline: 2px solid #fff; outline-offset: 3px; }
+.cim-icon { display: inline-flex; flex-shrink: 0; pointer-events: none; }
+.cim-icon svg { width: 20px; height: 20px; }
+.cim-stage {
+  position: relative;
+  display: flex;
+  flex: 1 1 0;
+  align-items: center;
+  justify-content: center;
+  min-width: 0;
+  min-height: 48px;
+  overflow: hidden;
+  background: #101012;
+  isolation: isolate;
+}
+.cim-image { flex: none; max-width: 100%; max-height: 100%; }
+.cim-canvas {
+  display: block;
+  width: 100%;
+  height: 100%;
+  background: transparent;
+  touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-touch-callout: none;
+  cursor: crosshair;
+}
+.cim-stage-message { padding: 16px; color: var(--cim-muted); text-align: center; }
+.cim-stage-message p { margin: 0 0 8px; }
+.cim-footer {
+  flex: 0 1 auto;
+  min-height: 0;
+  max-height: 58%;
+  overflow-y: auto;
+  padding: 12px 16px;
+  border-top: 1px solid var(--cim-line);
+  background: var(--cim-panel);
+  overscroll-behavior: contain;
+}
+.cim-toolbar,
+.cim-settings { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 16px; }
+.cim-settings { margin-top: 8px; }
+.cim-group { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.cim-tools .cim-button { flex: 1; }
+.cim-width { display: flex; align-items: center; gap: 8px; color: var(--cim-muted); }
+.cim-width select {
+  min-width: 100px;
+  min-height: 44px;
+  margin: 0;
+  padding: 8px;
+  border: 1px solid var(--cim-line);
+  border-radius: 10px;
+  background: var(--cim-bg);
+  color: var(--cim-text);
+  font: inherit;
+  font-size: 16px;
+  cursor: pointer;
+  touch-action: manipulation;
+}
+.cim-overlay .cim-swatch { position: relative; width: 44px; padding: 0; }
+.cim-swatch::before {
+  width: 22px;
+  height: 22px;
+  border: 1px solid rgb(255 255 255 / 40%);
+  border-radius: 50%;
+  background: var(--cim-ink);
+  content: "";
+}
+.cim-swatch[aria-pressed="true"]::before { outline: 2px solid #fff; outline-offset: 3px; }
+.cim-swatch span {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+.cim-hint,
+.cim-status,
+.cim-error { margin: 8px 0 0; font-size: 12px; color: var(--cim-muted); }
+.cim-status:empty { display: none; }
+.cim-error { color: #ffb9b9; }
+@media (hover: hover) {
+  .cim-overlay .cim-button:hover:not(:disabled) { background: #37373c; }
+  .cim-overlay .cim-primary:hover:not(:disabled) { background: #dcdce1; }
+}
+@media (max-width: 640px), (max-height: 520px) {
+  .cim-overlay { height: var(--app-height, 100dvh); padding: 0; }
+  .cim-dialog { width: 100%; height: 100%; border: 0; border-radius: 0; }
+  .cim-header {
+    gap: 8px;
+    padding: max(8px, var(--safe-top, env(safe-area-inset-top, 0px))) max(8px, var(--safe-right, env(safe-area-inset-right, 0px))) 8px max(8px, var(--safe-left, env(safe-area-inset-left, 0px)));
+  }
+  .cim-header .cim-button { padding-inline: 10px; }
+  .cim-footer { padding: 8px max(12px, var(--safe-right, env(safe-area-inset-right, 0px))) max(8px, var(--safe-bottom, env(safe-area-inset-bottom, 0px))) max(12px, var(--safe-left, env(safe-area-inset-left, 0px))); }
+  .cim-tools { flex: 1 1 100%; }
+  .cim-tools .cim-button { padding-inline: 6px; font-size: 12px; }
+  .cim-tools .cim-icon { display: none; }
+  .cim-history { flex: 1; }
+  .cim-history .cim-button { flex: 1; font-size: 12px; }
+  .cim-colors { gap: 4px; }
+  .cim-hint { margin-top: 4px; }
+}
+@media (max-height: 520px) and (min-width: 641px) {
+  .cim-tools { flex: 0 1 auto; }
+  .cim-history { flex: 0 1 auto; }
+  .cim-footer { max-height: 52%; }
+  .cim-hint { display: none; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .cim-dialog { animation: none; }
+  .cim-overlay .cim-button { transition: none; }
+}
+@keyframes cim-enter {
+  from { opacity: 0; transform: translateY(12px); }
+  to { opacity: 1; transform: translateY(0); }
+}

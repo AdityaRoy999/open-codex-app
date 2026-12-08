@@ -8,6 +8,8 @@
   <meta name="theme-color" content="#121215" />
   <link rel="manifest" href="/manifest.json" />
   <link rel="icon" href="/static/icon.svg" type="image/svg+xml" />
+  <link rel="stylesheet" href="/static/image-markup.css" />
+  <link rel="stylesheet" href="/static/desktop-controls.css" />
   <title>Codex Remote</title>
   <style>
     :root {
@@ -28,6 +30,11 @@
       --red: #f87171;
       --font-sans: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
       --font-mono: ui-monospace, "Cascadia Code", SFMono-Regular, Menlo, Consolas, monospace;
+      --app-height: 100dvh;
+      --safe-top: env(safe-area-inset-top, 0px);
+      --safe-bottom: env(safe-area-inset-bottom, 0px);
+      --safe-left: env(safe-area-inset-left, 0px);
+      --safe-right: env(safe-area-inset-right, 0px);
     }
 
     * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
@@ -45,10 +52,10 @@
     ::-webkit-scrollbar-thumb { background: rgba(255, 255, 255, 0.14); border-radius: 999px; }
 
     .root-frame {
-      display: flex; width: 100%; height: 100dvh; overflow: hidden; background: var(--bg);
+      display: flex; width: 100%; height: var(--app-height); overflow: hidden; background: var(--bg);
     }
     .app-shell {
-      display: flex; flex-direction: column; height: 100dvh; flex: 1; min-width: 0;
+      display: flex; flex-direction: column; height: var(--app-height); flex: 1; min-width: 0;
       max-width: 100%; margin: 0 auto; position: relative; overflow: hidden; background: var(--bg);
     }
     .chat-scroll, .composer-dock, .approval-banner { width: 100%; max-width: 920px; margin-left: auto; margin-right: auto; }
@@ -995,6 +1002,19 @@
       .att-image-remove::before { content: ''; position: absolute; inset: -8px; }
     }
     button { touch-action: manipulation; }
+    @media (max-width: 767px) {
+      html, body { font-size: 17px; }
+      .topbar { min-height: 44px; padding: calc(4px + var(--safe-top)) calc(12px + var(--safe-right)) 4px calc(12px + var(--safe-left)); }
+      .chat-scroll { padding: 12px 16px calc(20px + var(--safe-bottom)); }
+      .composer-dock { padding: 8px 16px calc(10px + var(--safe-bottom)); }
+      .codex-pill { min-height: 62px; padding: 14px; gap: 12px; border-radius: 39px; }
+      .codex-pill textarea { min-height: 24px; font-size: 17px; line-height: 1.35; }
+      .pill-ghost-btn, .codex-circle-btn, .icon-btn, .btn-pill { min-width: 44px; min-height: 44px; }
+      .dialog-card { max-width: 398px; max-height: calc(var(--app-height) - 32px); border-radius: 39px; }
+      .pop-item, .cx-head, .cx-subhead { min-height: 44px; }
+      .cx-row, .shell-card { border-radius: 20px; }
+      .mobile-actions-popover { right: calc(12px + var(--safe-right)); max-height: calc(var(--app-height) - 24px); border-radius: 20px; }
+    }
     @media (prefers-reduced-motion: reduce) {
       *, *::before, *::after { animation-duration: 0.01ms !important; transition-duration: 0.01ms !important; }
     }
@@ -1537,6 +1557,24 @@
   </div>
 
   <script>
+    function syncAppViewport() {
+      const root = document.documentElement;
+      const viewport = window.visualViewport;
+      if (!viewport || Math.abs((viewport.scale || 1) - 1) < 0.02) {
+        const height = viewport?.height || window.innerHeight;
+        if (height > 0) root.style.setProperty("--app-height", Math.round(height) + "px");
+      }
+    }
+    let viewportFrame = 0;
+    function queueViewportSync() {
+      if (viewportFrame) return;
+      viewportFrame = requestAnimationFrame(() => { viewportFrame = 0; syncAppViewport(); });
+    }
+    syncAppViewport();
+    window.addEventListener("resize", queueViewportSync, { passive: true });
+    window.visualViewport?.addEventListener("resize", queueViewportSync, { passive: true });
+    window.addEventListener("orientationchange", queueViewportSync, { passive: true });
+
     let SOLAR_DATA = {};
     function solarSvg(name, size = 16, cls = "") {
       const ico = SOLAR_DATA[name];
@@ -1613,6 +1651,12 @@
     let expandedIds = new Set();
     let collapsedGroups = new Set();
     let threadLoadSeq = 0;
+    window.CodexRemoteState = {
+      get threadId() { return currentThreadId; },
+      get activeTurnId() { return activeTurnId; },
+      get planMode() { return planMode; },
+      setCollaborationMode(mode) { planMode = mode === "plan"; }
+    };
 
     function showToast(msg, ms = 2800) {
       const el = document.getElementById("toast");
@@ -2884,27 +2928,28 @@
 
     function smoothToggleEl(container, bodySelector, capPx, isOpenCallback) {
       if (!container) return false;
-      // Only toggle this disclosure's body, never a nested child's body.
       const body = Array.from(container.children).find(el => el.matches(bodySelector));
       const opening = !container.classList.contains("open");
+      if (body?._accAnim) { body._accAnim.onfinish = null; body._accAnim.cancel(); body._accAnim = null; }
+      const startHeight = body ? body.getBoundingClientRect().height : 0;
       accordionOpen(container.id, opening);
       accordionChoices.set(accordionKey(container.id), opening);
-      if (body?._accAnim) {
-        body._accAnim.onfinish = null;
-        body._accAnim.cancel();
-        body._accAnim = null;
-      }
       container.classList.toggle("open", opening);
       if (isOpenCallback) isOpenCallback(opening);
-      // No height reads, caps, inline display overrides, or delayed close cleanup.
-      // Natural height also lets nested groups and streaming output grow freely.
-      if (body && opening && body.animate && !window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
-        const animation = body.animate([{ opacity: 0.4 }, { opacity: 1 }], { duration: 120, easing: "ease-out" });
-        body._accAnim = animation;
-        animation.onfinish = () => {
-          if (body._accAnim === animation) body._accAnim = null;
-        };
-      }
+      if (!body || !body.animate || window.matchMedia("(prefers-reduced-motion: reduce)").matches) return opening;
+      const endHeight = opening ? body.getBoundingClientRect().height : 0;
+      const springProgress = t => 1 - Math.pow(1 - t, 3) * (1 + 0.12 * Math.sin(t * Math.PI));
+      const frames = Array.from({ length: 21 }, (_, index) => {
+        const t = index / 20;
+        const eased = springProgress(t);
+        return { height: (startHeight + (endHeight - startHeight) * eased) + "px", opacity: opening ? 0.4 + 0.6 * eased : 1 - 0.6 * eased };
+      });
+      const animation = body.animate(frames, { duration: opening ? 360 : 260, easing: "linear", fill: "both" });
+      body._accAnim = animation;
+      animation.onfinish = () => {
+        if (body._accAnim !== animation) return;
+        body._accAnim = null; body.style.display = ""; body.style.height = ""; body.style.overflow = "";
+      };
       return opening;
     }
 
@@ -2934,6 +2979,13 @@
       document.getElementById("lightbox-img").src = url;
       document.getElementById("lightbox-path").textContent = rawPath || "";
       openModal("lightbox-modal");
+      const host = document.querySelector("#lightbox-modal .lightbox-inner, #lightbox-modal .dialog-card");
+      if (host && !host.querySelector(".lightbox-markup-btn")) {
+        const button = document.createElement("button");
+        button.className = "lightbox-markup-btn"; button.textContent = "Annotate image";
+        button.onclick = () => window.CodexImageMarkup?.open({ url, name: rawPath || "image" });
+        host.appendChild(button);
+      }
     }
 
     function formatClockTime(ms) {
@@ -3890,6 +3942,8 @@
       showNextPendingRequest();
     }
 
+    window.resolveCodexPendingRequest = resolvePendingRequest;
+
     function showNextPendingRequest() {
       const next = pendingApproval || pendingRequests.values().next().value;
       if (!next) {
@@ -3898,6 +3952,7 @@
       }
       if (pendingApproval === next && document.getElementById("approval-banner").classList.contains("show")) return;
       pendingApproval = next;
+      if (window.CodexDesktopControls?.renderRequest?.(next)) return;
       const p = next.params || {};
       const input = next.method === "item/tool/requestUserInput";
       const approval = next.kind === "approval" || (!next.kind && (/requestApproval$/.test(next.method || "") || /^(execCommandApproval|applyPatchApproval)$/.test(next.method || "")));
@@ -3982,7 +4037,8 @@
           method: "POST",
           body: JSON.stringify({
             text, model: selectedModel, effort: selectedEffort,
-            approvalPolicy, activeTurnId, attachments: apiAttachments, planMode: usePlan
+            approvalPolicy, activeTurnId, attachments: apiAttachments, planMode: usePlan,
+            collaborationMode: window.CodexDesktopControls?.getCollaborationMode?.() || undefined
           })
         });
         if (res.forkedThread?.id && res.forkedThread.id !== currentThreadId) {
@@ -5342,5 +5398,7 @@
     })();
   </script>
   <div id="cx-dd-portal" class="cx-dd-portal"></div>
+  <script src="/static/image-markup.js"></script>
+  <script src="/static/desktop-controls.js"></script>
 </body>
 </html>

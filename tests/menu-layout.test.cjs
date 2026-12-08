@@ -137,13 +137,14 @@ test('Escape dismisses Actions menu without relying on the composer or slash-com
   } finally { a.close(); }
 });
 
-test('accordion interaction contains no measured or animated height layout work', () => {
+test('spring disclosure measures only the target and does not run a per-frame JS layout loop', () => {
   const toggle = source.match(/function smoothToggleEl\([\s\S]*?(?=\n\s*function toggleRow\()/)?.[0];
   assert.ok(toggle, 'accordion toggle implementation should be present');
-  assert.doesNotMatch(toggle, /scrollHeight|getBoundingClientRect|offsetHeight/);
-  assert.doesNotMatch(toggle, /\bheight\s*:/i);
-  assert.match(toggle, /body\.animate\(\[\{\s*opacity:/);
-  assert.doesNotMatch(toggle, /animate\(\[[\s\S]{0,180}height/i);
+  assert.doesNotMatch(toggle, /scrollHeight|offsetHeight|requestAnimationFrame|setInterval/);
+  assert.equal((toggle.match(/getBoundingClientRect/g)||[]).length,2);
+  assert.match(toggle, /body\.animate\(frames/);
+  assert.match(toggle, /springProgress/);
+  assert.match(toggle, /body\._accAnim !== animation/);
 });
 
 test('mobile Actions rows retain a 44px touch target', () => {
