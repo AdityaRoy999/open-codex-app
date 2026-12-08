@@ -1,0 +1,38 @@
+.gradual-blur {
+  position: absolute;
+  inset-inline: 0;
+  height: var(--gradual-blur-height, 6rem);
+  z-index: 5;
+  overflow: hidden;
+  pointer-events: none;
+  opacity: var(--gradual-blur-reveal, 1);
+  transition: opacity var(--gradual-blur-duration, 0.3s) var(--gradual-blur-easing, ease-out);
+}
+
+.gradual-blur[data-position="top"] { top: 0; }
+.gradual-blur[data-position="bottom"] { bottom: 0; }
+.gradual-blur[data-position="top"] .gradual-blur__layer { --gradual-blur-direction: to top; }
+.gradual-blur[data-position="bottom"] .gradual-blur__layer { --gradual-blur-direction: to bottom; }
+.gradual-blur__layer,
+.gradual-blur__wash {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+}
+.gradual-blur__layer {
+  -webkit-mask-image: linear-gradient(var(--gradual-blur-direction), transparent var(--blur-from), #000 var(--blur-to));
+  mask-image: linear-gradient(var(--gradual-blur-direction), transparent var(--blur-from), #000 var(--blur-to));
+  -webkit-backdrop-filter: blur(var(--gradual-blur-radius, 0px));
+  backdrop-filter: blur(var(--gradual-blur-radius, 0px));
+  opacity: var(--gradual-blur-opacity, 1);
+  will-change: backdrop-filter;
+}
+.gradual-blur__wash {
+  background: var(--gradual-blur-tint, transparent);
+  -webkit-mask-image: linear-gradient(var(--gradual-blur-direction), transparent, #000);
+  mask-image: linear-gradient(var(--gradual-blur-direction), transparent, #000);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .gradual-blur { transition: none; }
+}
