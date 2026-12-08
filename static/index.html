@@ -323,7 +323,6 @@
     .topbar-left { display: flex; align-items: center; gap: 10px; min-width: 0; flex: 1; }
     .topbar-actions { display: flex; gap: 5px; align-items: center; }
     .mobile-actions-btn { display: none !important; }
-    .mobile-actions-popover { position: fixed; top: var(--header-menu-top, 66px); bottom: auto; left: auto; right: 12px; z-index: 70; }
     .icon-btn {
       display: inline-flex; align-items: center; justify-content: center; gap: 5px;
       height: 34px; min-width: 34px; padding: 0 9px; border-radius: 10px;
@@ -679,14 +678,25 @@
     /* Popover Menus (Screenshots 2-8) */
     .popover-backdrop { position: fixed; inset: 0; z-index: 45; display: none; }
     .popover-backdrop.show { display: block; }
+    .popover-backdrop.header-menu { z-index: 315; }
     .codex-popover {
-      position: absolute; bottom: calc(100% + 6px); left: 12px; z-index: 50;
+      position: absolute; bottom: calc(100% + 6px); left: 12px; z-index: 70;
       width: min(375px, calc(100vw - 24px));
       background: var(--popover); border: none;
       border-radius: 16px; padding: 10px;
-      display: none; flex-direction: column; gap: 4px;
+      display: flex; flex-direction: column; gap: 4px;
       max-height: 62dvh; overflow-y: auto;
-      animation: popIn 0.14s cubic-bezier(0.16, 1, 0.3, 1);
+      visibility: hidden; pointer-events: none; opacity: 0;
+      transform: translateY(6px) scale(0.98); transform-origin: bottom left;
+      transition: opacity 120ms ease, transform 160ms cubic-bezier(0.16, 1, 0.3, 1), visibility 0s linear 160ms;
+    }
+    /* Keep header positioning after the shared composer-popover rules. */
+    .codex-popover.mobile-actions-popover {
+      position: fixed; top: var(--header-menu-top, 66px); bottom: auto;
+      left: auto; right: 12px; z-index: 320;
+      width: min(280px, calc(100vw - 24px));
+      max-height: min(62dvh, calc(100dvh - var(--header-menu-top, 66px) - 12px));
+      transform: translateY(-6px) scale(0.98); transform-origin: top right;
     }
     .codex-popover.right { left: auto; right: 12px; width: min(224px, calc(100vw - 24px)); }
     .codex-popover.slash-menu { left: 12px; right: 12px; width: auto; max-width: 720px; padding: 6px; }
@@ -705,7 +715,8 @@
     .codex-popover.top-right {
       bottom: auto; top: calc(100% + 6px); left: auto; right: 12px; width: min(260px, calc(100vw - 24px));
     }
-    .codex-popover.show { display: flex; }
+    .codex-popover.show { visibility: visible; pointer-events: auto; opacity: 1; transform: none; transition-delay: 0s; }
+    .codex-popover.mobile-actions-popover.show { transform: none; }
     @keyframes popIn { from { opacity: 0; transform: translateY(6px) scale(0.98); } to { opacity: 1; transform: translateY(0) scale(1); } }
 
     .pop-hdr {
@@ -1347,21 +1358,12 @@
         <span id="approval-title">Permission Requested</span>
       </div>
       <div id="approval-detail" style="font-family:var(--font-mono);font-size:12px;white-space:pre-wrap;max-height:100px;overflow:auto;"></div>
-      <div class="approval-actions">
+      <form id="user-input-form" style="display:none;max-height:42dvh;overflow:auto;" onsubmit="event.preventDefault(); sendUserInput()"></form>
+      <div id="approval-actions" class="approval-actions">
         <button class="btn-pill primary" onclick="sendApproval('accept')">Approve</button>
         <button class="btn-pill sec" onclick="sendApproval('acceptForSession')">Approve Session</button>
         <button class="btn-pill danger" onclick="sendApproval('decline')">Decline</button>
       </div>
-    </div>
-
-    <div id="popover-backdrop" class="popover-backdrop" onclick="closeCodexMenus()"></div>
-    <div id="mobile-actions-popover" class="codex-popover mobile-actions-popover" aria-label="Chat actions">
-      <div class="pop-hdr">Chat actions</div>
-      <button class="pop-item" onclick="closeCodexMenus(); openControlCenter()"><span class="pop-item-ico" data-solar="settings-linear"></span><span class="pop-item-title">Settings and features</span></button>
-      <button class="pop-item" onclick="closeCodexMenus(); refreshActiveThread()"><span class="pop-item-ico" data-solar="restart-linear"></span><span class="pop-item-title">Refresh chat</span></button>
-      <button class="pop-item" onclick="closeCodexMenus(); openWorkspaceApp()"><span class="pop-item-ico" data-solar="square-top-down-linear"></span><span class="pop-item-title">Open app / workspace</span></button>
-      <button class="pop-item" onclick="closeCodexMenus(); openConnect()"><span class="pop-item-ico" data-solar="qr-code-linear"></span><span class="pop-item-title">Pair a device</span></button>
-      <button id="native-host-settings" class="pop-item" style="display:none;" onclick="closeCodexMenus(); openNativeHostSettings()"><span class="pop-item-ico" data-solar="server-cog-linear"></span><span class="pop-item-title">Change host server</span></button>
     </div>
 
     <!-- Composer Dock -->
@@ -1449,11 +1451,11 @@
               <span id="slider-model-name">6.1 Sol</span>
               <span>›</span>
             </button>
-            <button class="slider-reset-btn" onclick="setEffort('medium')" title="Reset effort">
+            <button class="slider-reset-btn" onclick="setEffort(modelDefaultEffort())" title="Reset effort">
               <span data-solar="restart-linear" data-size="13"></span>
             </button>
           </div>
-          <div id="effort-slider-track" class="slider-track-wrap">
+          <div id="effort-slider-track" class="slider-track-wrap" role="slider" tabindex="0" aria-label="Reasoning effort" aria-valuemin="0" aria-valuemax="6" aria-valuenow="4" aria-valuetext="XHigh">
             <div id="slider-fill" class="slider-fill purple-grad" style="width:82%;"></div>
             <div class="slider-dots">
               <span class="slider-dot"></span><span class="slider-dot"></span><span class="slider-dot"></span>
@@ -1522,6 +1524,18 @@
   </aside>
   </div><!-- /.root-frame -->
 
+  <!-- These fixed overlays must live outside the overflow-clipped app shell. -->
+  <div id="popover-backdrop" class="popover-backdrop" onclick="closeCodexMenus()"></div>
+  <div id="mobile-actions-popover" class="codex-popover mobile-actions-popover" aria-label="Chat actions">
+    <div class="pop-hdr">Chat actions</div>
+    <button class="pop-item" onclick="closeCodexMenus(); openControlCenter()"><span class="pop-item-ico" data-solar="settings-linear"></span><span class="pop-item-title">Settings and features</span></button>
+    <button class="pop-item" onclick="closeCodexMenus(); refreshActiveThread()"><span class="pop-item-ico" data-solar="restart-linear"></span><span class="pop-item-title">Refresh chat</span></button>
+    <button class="pop-item" onclick="closeCodexMenus(); openWorkspaceApp()"><span class="pop-item-ico" data-solar="square-top-down-linear"></span><span class="pop-item-title">Open app / workspace</span></button>
+    <button class="pop-item" onclick="closeCodexMenus(); openConnect()"><span class="pop-item-ico" data-solar="qr-code-linear"></span><span class="pop-item-title">Pair a device</span></button>
+    <button id="completion-notifications-btn" class="pop-item" onclick="closeCodexMenus(); toggleCompletionNotifications()"><span class="pop-item-ico" data-solar="bell-linear"></span><span class="pop-item-body"><span id="completion-notifications-label" class="pop-item-title">Enable completion notifications</span><span class="pop-item-sub">While this device is connected</span></span></button>
+    <button id="native-host-settings" class="pop-item" style="display:none;" onclick="closeCodexMenus(); openNativeHostSettings()"><span class="pop-item-ico" data-solar="server-cog-linear"></span><span class="pop-item-title">Change host server</span></button>
+  </div>
+
   <script>
     let SOLAR_DATA = {};
     function solarSvg(name, size = 16, cls = "") {
@@ -1568,6 +1582,8 @@
     };
 
     const EFFORTS = ["minimal", "low", "medium", "high", "xhigh", "max", "ultra"];
+    let defaultEffort = "xhigh";
+    const threadRunSelections = new Map();
     let authToken = localStorage.getItem("codex_remote_token") || "";
     let ws = null;
     let wsConnectedBefore = false;
@@ -1593,6 +1609,7 @@
     let pendingAttachments = [];
     let sendingMessage = false;
     let pendingApproval = null;
+    const pendingRequests = new Map();
     let expandedIds = new Set();
     let collapsedGroups = new Set();
     let threadLoadSeq = 0;
@@ -1753,8 +1770,10 @@
       closeCodexMenus();
       if (!wasOpen) {
         if (id === "mobile-actions-popover") {
-          target.style.setProperty("--header-menu-top", document.querySelector(".topbar").getBoundingClientRect().bottom + 6 + "px");
+          positionHeaderMenu();
+          updateNotificationControl();
           document.getElementById("mobile-actions-btn").setAttribute("aria-expanded", "true");
+          document.getElementById("popover-backdrop").classList.add("header-menu");
         }
         target.classList.add("show");
         document.getElementById("popover-backdrop").classList.add("show");
@@ -1763,13 +1782,110 @@
 
     function closeCodexMenus() {
       document.querySelectorAll(".codex-popover").forEach(el => el.classList.remove("show"));
-      document.getElementById("popover-backdrop").classList.remove("show");
+      document.getElementById("popover-backdrop").classList.remove("show", "header-menu");
       document.getElementById("mobile-actions-btn").setAttribute("aria-expanded", "false");
       slashOpen = false;
     }
 
+    function positionHeaderMenu() {
+      const target = document.getElementById("mobile-actions-popover");
+      target.style.setProperty("--header-menu-top", document.querySelector(".topbar").getBoundingClientRect().bottom + 6 + "px");
+    }
+
+    document.addEventListener("keydown", ev => {
+      if (ev.key === "Escape") closeCodexMenus();
+    });
+    window.visualViewport?.addEventListener("resize", () => {
+      if (document.getElementById("mobile-actions-popover").classList.contains("show")) positionHeaderMenu();
+    });
+
     function openNativeHostSettings() {
       window.webkit?.messageHandlers?.codexHostSettings?.postMessage("open");
+    }
+
+    let completionNotificationsEnabled = localStorage.getItem("codex_completion_notifications") === "true";
+    let nativeNotificationPermission = "default";
+    const observedCompletionTurns = new Map();
+    const deliveredCompletions = new Set();
+
+    function notificationBridge() { return window.webkit?.messageHandlers?.codexNotifications; }
+
+    function updateNotificationControl() {
+      const supported = Boolean(notificationBridge() || (window.isSecureContext && "Notification" in window));
+      const button = document.getElementById("completion-notifications-btn");
+      button.disabled = !supported;
+      button.setAttribute("aria-pressed", String(completionNotificationsEnabled));
+      document.getElementById("completion-notifications-label").textContent = !supported
+        ? "Notifications require the iOS app or HTTPS"
+        : completionNotificationsEnabled ? "Disable completion notifications" : "Enable completion notifications";
+    }
+
+    window.codexNativeNotificationStatus = info => {
+      nativeNotificationPermission = info?.permission || "default";
+      if (nativeNotificationPermission !== "granted") {
+        completionNotificationsEnabled = false;
+        localStorage.setItem("codex_completion_notifications", "false");
+      }
+      updateNotificationControl();
+    };
+    window.codexOpenNotificationThread = async threadId => {
+      if (typeof threadId !== "string" || !threadId || threadId.length > 200) return false;
+      closeCodexMenus();
+      try { await openThread(threadId); return currentThread?.id === threadId; }
+      catch (e) { showToast(e.message); return false; }
+    };
+
+    async function toggleCompletionNotifications() {
+      if (completionNotificationsEnabled) {
+        completionNotificationsEnabled = false;
+        localStorage.setItem("codex_completion_notifications", "false");
+        updateNotificationControl();
+        return;
+      }
+      if (notificationBridge()) {
+        // Persist intent before the asynchronous native permission callback.
+        completionNotificationsEnabled = true;
+        localStorage.setItem("codex_completion_notifications", "true");
+        notificationBridge().postMessage({ action: "requestPermission" });
+      } else if (window.isSecureContext && "Notification" in window) {
+        try {
+          completionNotificationsEnabled = await Notification.requestPermission() === "granted";
+          localStorage.setItem("codex_completion_notifications", String(completionNotificationsEnabled));
+          if (!completionNotificationsEnabled) showToast("Allow notifications in your device settings to receive completion alerts.");
+        } catch (_) { showToast("Notifications are unavailable in this browser. Use the iOS app."); }
+      }
+      updateNotificationControl();
+    }
+
+    function observeCompletionTurn(threadId, turnId) {
+      if (!threadId) return;
+      const previous = observedCompletionTurns.get(threadId);
+      // Keep a known ID if another event reports only desktop-live activity.
+      observedCompletionTurns.set(threadId, turnId || previous || `observed-${Date.now()}`);
+    }
+
+    function notifyTurnCompleted(threadId, turnId, status = "completed") {
+      if (!threadId) return;
+      const observed = observedCompletionTurns.get(threadId);
+      observedCompletionTurns.delete(threadId);
+      const stableTurnId = turnId || observed;
+      if (!stableTurnId) return; // Never alert from a history snapshot or unknown completion.
+      const key = `${threadId}:${stableTurnId}`;
+      if (deliveredCompletions.has(key)) return;
+      deliveredCompletions.add(key);
+      if (deliveredCompletions.size > 200) deliveredCompletions.delete(deliveredCompletions.values().next().value);
+      if (!completionNotificationsEnabled || ["interrupted", "aborted", "cancelled"].includes(status)) return;
+      const thread = allThreads.find(t => t.id === threadId) || (threadId === currentThreadId ? currentThread : null);
+      const title = String(thread?.name || thread?.title || "Codex Remote").slice(0, 120);
+      const body = status === "failed" ? "Codex needs attention. Open the chat for details." : "Codex finished working. Open the chat to see the result.";
+      const payload = { action: "completed", threadId, turnId: stableTurnId, title, body, status };
+      if (notificationBridge()) notificationBridge().postMessage(payload);
+      else if (window.isSecureContext && window.Notification?.permission === "granted") {
+        try {
+          const notification = new Notification(title, { body, tag: key });
+          notification.onclick = () => { window.focus(); window.codexOpenNotificationThread(threadId); notification.close(); };
+        } catch (_) { /* Some mobile browsers support permission but require native notifications. */ }
+      }
     }
 
     function openEffortPopover(ev) {
@@ -1814,12 +1930,31 @@
       return map[eff] || (eff ? eff.charAt(0).toUpperCase() + eff.slice(1) : eff);
     }
 
-    function setEffort(eff) {
-      if (!EFFORTS.includes(eff)) eff = "medium";
+    function modelEfforts() {
+      const model = availableModels.find(m => m.id === selectedModel);
+      const advertised = model?.supportedReasoningEfforts || model?.supported_reasoning_efforts;
+      const choices = Array.isArray(advertised) ? advertised.map(v => typeof v === "string" ? v : v.reasoningEffort || v.reasoning_effort).filter(v => EFFORTS.includes(v)) : [];
+      return choices.length ? [...new Set(choices)] : EFFORTS;
+    }
+
+    function modelDefaultEffort() {
+      const model = availableModels.find(m => m.id === selectedModel);
+      const candidate = model?.defaultReasoningEffort || model?.default_reasoning_effort || defaultEffort;
+      return modelEfforts().includes(candidate) ? candidate : modelEfforts()[0];
+    }
+
+    function rememberThreadSelection() {
+      if (currentThreadId) threadRunSelections.set(currentThreadId, { model: selectedModel, effort: selectedEffort });
+    }
+
+    function setEffort(eff, remember = true) {
+      const efforts = modelEfforts();
+      if (!efforts.includes(eff)) eff = modelDefaultEffort();
       const changed = selectedEffort !== eff;
       selectedEffort = eff;
-      const idx = EFFORTS.indexOf(eff);
-      const pct = Math.max(7, Math.min(94, 7 + (idx / (EFFORTS.length - 1)) * 87));
+      if (remember) rememberThreadSelection();
+      const idx = efforts.indexOf(eff);
+      const pct = efforts.length === 1 ? 50 : Math.max(7, Math.min(94, 7 + (idx / (efforts.length - 1)) * 87));
       const pretty = prettyEffortName(eff);
       const lblEl = document.getElementById("effort-lbl");
       lblEl.textContent = pretty;
@@ -1828,24 +1963,31 @@
       titleEl.textContent = pretty;
       titleEl.className = "slider-effort-title" + (eff === "ultra" ? " ultra" : (eff === "max" ? " blue" : (idx >= 4 ? " purple" : "")));
       if (changed) {
-        titleEl.classList.remove("pop");
-        void titleEl.offsetWidth;
-        titleEl.classList.add("pop");
+        titleEl.getAnimations?.().forEach(a => a.cancel());
+        if (!window.matchMedia("(prefers-reduced-motion: reduce)").matches) titleEl.animate?.([{transform:"scale(0.96)"},{transform:"scale(1)"}], {duration:140,easing:"ease-out"});
       }
       const fill = document.getElementById("slider-fill");
       fill.style.width = `calc(${pct}% + 10px)`;
       fill.classList.toggle("purple-grad", idx >= 4 && eff !== "ultra");
       fill.classList.toggle("ultra-grad", eff === "ultra");
       document.getElementById("slider-thumb").style.left = pct + "%";
+      const track = document.getElementById("effort-slider-track");
+      track.setAttribute("aria-valuemax", String(efforts.length - 1));
+      track.setAttribute("aria-valuenow", String(idx));
+      track.setAttribute("aria-valuetext", pretty);
+      document.querySelector(".slider-dots").innerHTML = efforts.map(() => '<span class="slider-dot"></span>').join("");
     }
 
     function initEffortSliderDrag() {
       const track = document.getElementById("effort-slider-track");
+      if (track.dataset.bound) return;
+      track.dataset.bound = "true";
       const pick = (clientX) => {
         const rect = track.getBoundingClientRect();
         const ratio = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
-        const idx = Math.round(ratio * (EFFORTS.length - 1));
-        setEffort(EFFORTS[idx]);
+        const efforts = modelEfforts();
+        const idx = Math.round(ratio * (efforts.length - 1));
+        setEffort(efforts[idx]);
       };
       let dragging = false;
       track.addEventListener("pointerdown", (e) => {
@@ -1858,10 +2000,22 @@
       const endDrag = () => { dragging = false; track.classList.remove("dragging"); };
       track.addEventListener("pointerup", endDrag);
       track.addEventListener("pointercancel", endDrag);
+      track.addEventListener("keydown", ev => {
+        const efforts = modelEfforts();
+        let index = efforts.indexOf(selectedEffort);
+        if (["ArrowRight", "ArrowUp"].includes(ev.key)) index++;
+        else if (["ArrowLeft", "ArrowDown"].includes(ev.key)) index--;
+        else if (ev.key === "Home") index = 0;
+        else if (ev.key === "End") index = efforts.length - 1;
+        else return;
+        ev.preventDefault();
+        setEffort(efforts[Math.max(0, Math.min(efforts.length - 1, index))]);
+      });
     }
 
     function setModel(id) {
       selectedModel = id;
+      setEffort(selectedEffort);
       const s = shortModelName(id);
       document.getElementById("model-lbl").textContent = s;
       document.getElementById("slider-model-name").textContent = s;
@@ -2040,10 +2194,11 @@
     }
 
     async function initApp() {
+      updateNotificationControl();
       await loadSolarIcons();
       initEffortSliderDrag();
       initRightPaneResizer();
-      setEffort(selectedEffort);
+      setEffort(selectedEffort, false);
       renderModelPopover();
       connectWs();
       loadStatus();
@@ -2052,6 +2207,8 @@
       await loadThreads();
       if (currentThreadId) await openThread(currentThreadId);
       else if (allThreads.length > 0) await openThread(allThreads[0].id);
+      // Native notification taps can navigate only after initial chat restoration.
+      notificationBridge()?.postMessage({ action: "status" });
     }
 
     async function loadCapabilities(cwd) {
@@ -2159,7 +2316,7 @@
         if (statusData.activeThreads) activeThreadsMap = statusData.activeThreads;
         filterThreads();
         renderTunnelState(statusData.tunnel);
-        if (statusData.pendingApprovals?.length) showApproval(statusData.pendingApprovals[0]);
+        if (statusData.pendingApprovals) syncPendingRequests(statusData.pendingApprovals);
       } catch (e) {}
     }
 
@@ -2227,12 +2384,13 @@
         const res = await api("/api/models");
         const visible = (res.models || []).filter(m => !m.hidden && m.visibility !== "hide");
         if (visible.length) {
-          availableModels = visible.map(m => ({ id: m.id || m.slug, label: m.displayName || m.display_name || (m.id || m.slug) }));
+          availableModels = visible.map(m => ({ ...m, id: m.id || m.slug, label: m.displayName || m.display_name || (m.id || m.slug) }));
         }
-        if (res.config?.model) selectedModel = res.config.model;
-        if (res.config?.model_reasoning_effort && EFFORTS.includes(res.config.model_reasoning_effort)) {
-          setEffort(res.config.model_reasoning_effort);
-        }
+        defaultEffort = res.config?.model_reasoning_effort || defaultEffort;
+        if (!currentThread) {
+          if (res.config?.model) selectedModel = res.config.model;
+          setEffort(defaultEffort, false);
+        } else setEffort(selectedEffort, false);
         const s = shortModelName(selectedModel);
         document.getElementById("model-lbl").textContent = s;
         document.getElementById("slider-model-name").textContent = s;
@@ -2652,12 +2810,15 @@
         const folder = (currentThread.cwd || "").split("\\").pop() || "";
         const m = currentThread.model || "";
         if (currentThread.model) {
-          selectedModel = currentThread.model;
+          selectedModel = threadRunSelections.get(threadId)?.model || currentThread.model;
           const s = shortModelName(selectedModel);
           document.getElementById("model-lbl").textContent = s;
           document.getElementById("slider-model-name").textContent = s;
           renderModelPopover();
         }
+        const saved = threadRunSelections.get(threadId);
+        const metadata = allThreads.find(t => t.id === threadId) || {};
+        setEffort(saved?.effort || currentThread.reasoningEffort || currentThread.reasoning_effort || currentThread.effort || metadata.reasoningEffort || modelDefaultEffort(), false);
         const turns = currentThread.turns || [];
         const inProg = turns.find(t => t.status === "inProgress");
         const liveStatus = activeThreadsMap[threadId];
@@ -2674,6 +2835,7 @@
     }
 
     function refreshActiveThread() {
+      gitChangesCache = null;
       if (currentThreadId) openThread(currentThreadId);
       loadThreads();
     }
@@ -3414,7 +3576,8 @@
         return `<div class="msg-user-wrap">${imgHtml}${filesHtml}${txtHtml}${userFooter}</div>`;
       }
       if (t === "agentMessage") {
-        return `<div class="msg-assistant md-prose">${renderMarkdown(it.text)}</div>`;
+        const rendered = renderAssistantMarkdown(it.text);
+        return rendered ? `<div class="msg-assistant md-prose">${rendered}</div>` : "";
       }
       if (!showVerbose) return "";
 
@@ -3529,6 +3692,8 @@
     function handleWsMessage(msg) {
       if (msg.type === "hello") {
         if (msg.activeThreads) { activeThreadsMap = msg.activeThreads; filterThreads(); }
+        for (const tid of Object.keys(msg.activeThreads || {})) observeCompletionTurn(tid);
+        if (msg.pendingApprovals) syncPendingRequests(msg.pendingApprovals);
         return;
       }
       if (msg.type === "threads_changed") {
@@ -3554,14 +3719,12 @@
       }
       if (msg.type === "approval_request") { showApproval(msg); return; }
       if (msg.type === "approval_resolved") {
-        if (pendingApproval?.requestId === msg.requestId) {
-          pendingApproval = null;
-          document.getElementById("approval-banner").classList.remove("show");
-        }
+        resolvePendingRequest(msg.requestId);
         return;
       }
       if (msg.type === "rollout_activity") {
         if (msg.threadId) activeThreadsMap[msg.threadId] = msg.statusText || "Thinking";
+        if (msg.threadId) observeCompletionTurn(msg.threadId, msg.turnId);
         if (msg.threadId === currentThreadId) {
           if (!activeTurnId) setRunningState("desktop-live", msg.statusText);
           else setLiveActivityText(msg.statusText);
@@ -3573,6 +3736,7 @@
         const ev = msg.event || {};
         const tid = msg.threadId;
         if (ev.type === "task_started") {
+          observeCompletionTurn(tid, ev.turn_id || msg.turnId);
           activeThreadsMap[tid] = "Thinking";
           filterThreads();
           if (tid === currentThreadId) {
@@ -3580,6 +3744,8 @@
             ensureLiveTurn(ev.turn_id || "desktop-live");
           }
         } else if (ev.type === "task_complete" || ev.type === "turn_aborted") {
+          notifyTurnCompleted(tid, ev.turn_id || msg.turnId, ev.type === "turn_aborted" ? "aborted" : "completed");
+          if (tid === currentThreadId) gitChangesCache = null;
           delete activeThreadsMap[tid];
           filterThreads();
           if (tid === currentThreadId) {
@@ -3618,6 +3784,10 @@
       }
       if (msg.type !== "rpc_notification") return;
       const { method, params } = msg;
+      if (method === "turn/started") observeCompletionTurn(params?.threadId, params?.turn?.id);
+      if (method === "turn/completed") notifyTurnCompleted(params?.threadId || currentThreadId, params?.turn?.id, params?.turn?.status || "completed");
+      if ((!params?.threadId || params.threadId === currentThreadId) &&
+          (method === "turn/completed" || (method === "item/completed" && params?.item?.type === "fileChange"))) gitChangesCache = null;
       if (params?.threadId && params.threadId !== currentThreadId) {
         if (method === "thread/status/changed") loadThreads();
         return;
@@ -3697,20 +3867,81 @@
       return it;
     }
 
+    function syncPendingRequests(requests) {
+      pendingRequests.clear();
+      for (const req of requests) {
+        const id = req.requestId ?? req.id;
+        if (id != null) pendingRequests.set(String(id), { ...req, requestId: String(id) });
+      }
+      if (!pendingRequests.has(pendingApproval?.requestId)) pendingApproval = null;
+      showNextPendingRequest();
+    }
+
     function showApproval(req) {
-      pendingApproval = req;
-      const p = req.params || {};
-      document.getElementById("approval-title").textContent = req.method.includes("command") ? "Approve Command?" : "Approve File Edit?";
-      document.getElementById("approval-detail").textContent = p.command || p.reason || JSON.stringify(p);
+      const id = req.requestId ?? req.id;
+      if (id == null) return;
+      pendingRequests.set(String(id), { ...req, requestId: String(id) });
+      showNextPendingRequest();
+    }
+
+    function resolvePendingRequest(id) {
+      pendingRequests.delete(String(id));
+      if (pendingApproval?.requestId === String(id)) pendingApproval = null;
+      showNextPendingRequest();
+    }
+
+    function showNextPendingRequest() {
+      const next = pendingApproval || pendingRequests.values().next().value;
+      if (!next) {
+        document.getElementById("approval-banner").classList.remove("show");
+        return;
+      }
+      if (pendingApproval === next && document.getElementById("approval-banner").classList.contains("show")) return;
+      pendingApproval = next;
+      const p = next.params || {};
+      const input = next.method === "item/tool/requestUserInput";
+      const approval = next.kind === "approval" || (!next.kind && (/requestApproval$/.test(next.method || "") || /^(execCommandApproval|applyPatchApproval)$/.test(next.method || "")));
+      document.getElementById("approval-title").textContent = input ? "Codex needs your input" : approval ? "Permission requested" : "Client action required";
+      document.getElementById("approval-detail").textContent = input ? "Answer to continue this task." : p.command || p.reason || (approval ? JSON.stringify(p) : `This request (${next.method || 'unknown'}) needs its originating Codex client.`);
+      document.getElementById("approval-actions").style.display = approval ? "flex" : "none";
+      const form = document.getElementById("user-input-form");
+      form.style.display = input ? "block" : "none";
+      form.innerHTML = input ? (p.questions || []).map((q, index) => `<fieldset style="border:0;padding:4px 0 12px;margin:0;">
+        <legend style="font-weight:600;">${esc(q.header || q.id || "Question")}</legend>
+        <p style="margin:4px 0 8px;">${esc(q.question || "")}</p>
+        ${(q.options || []).map((option, optIndex) => `<label style="display:flex;gap:8px;align-items:center;min-height:44px;"><input type="radio" name="answer-${index}" value="${optIndex}" /><span>${esc(option.label)}${option.description ? `<span class="pop-item-sub" style="display:block;">${esc(option.description)}</span>` : ""}</span></label>`).join("")}
+        <label for="answer-text-${index}" class="pop-item-sub">${q.options?.length ? "Or enter your own answer" : "Your answer"}</label>
+        <input id="answer-text-${index}" class="cx-input" type="${q.isSecret ? 'password' : 'text'}" autocomplete="off" placeholder="Type an answer" />
+      </fieldset>`).join("") + `<button class="btn-pill primary" type="submit">Send answers</button>` : "";
       document.getElementById("approval-banner").classList.add("show");
+    }
+
+    async function sendUserInput() {
+      if (pendingApproval?.method !== "item/tool/requestUserInput") return;
+      const request = pendingApproval;
+      const answers = {};
+      for (const [index, question] of (request.params.questions || []).entries()) {
+        const custom = document.getElementById(`answer-text-${index}`).value.trim();
+        const selected = document.querySelector(`input[name="answer-${index}"]:checked`);
+        const answer = custom || (selected ? question.options?.[Number(selected.value)]?.label : "");
+        if (!answer) { showToast("Answer each question to continue."); return; }
+        answers[question.id] = { answers: [answer] };
+      }
+      const submit = document.querySelector('#user-input-form button[type="submit"]');
+      submit.disabled = true;
+      try {
+        await api(`/api/approvals/${encodeURIComponent(request.requestId)}`, { method: "POST", body: JSON.stringify({ answers }) });
+        resolvePendingRequest(request.requestId);
+      } catch (e) { showToast(e.message); }
+      finally { submit.disabled = false; }
     }
 
     async function sendApproval(decision) {
       if (!pendingApproval) return;
+      const request = pendingApproval;
       try {
-        await api(`/api/approvals/${pendingApproval.requestId}`, { method: "POST", body: JSON.stringify({ decision }) });
-        pendingApproval = null;
-        document.getElementById("approval-banner").classList.remove("show");
+        await api(`/api/approvals/${encodeURIComponent(request.requestId)}`, { method: "POST", body: JSON.stringify({ decision }) });
+        resolvePendingRequest(request.requestId);
       } catch (e) { showToast(e.message); }
     }
 
@@ -4100,6 +4331,14 @@
         .replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, `<a href="$2" target="_blank" rel="noopener" style="color:#60a5fa;text-decoration:underline;text-underline-offset:3px;">$1</a>`);
     }
 
+    function renderAssistantMarkdown(src) {
+      // Internal browser status directives are UI metadata. Keep quoted code intact.
+      const prose = String(src || "").split(/(```[\s\S]*?```)/g).map((part, index) => index % 2 ? part :
+        part.replace(/^[ \t]*::browser-complete\{title="(?:[^"\\]|\\.)*"\}[ \t]*(?:\r?\n|$)/gm, "")
+      ).join("");
+      return renderMarkdown(prose);
+    }
+
     function renderMarkdown(src) {
       const parts = String(src).split(/```([a-zA-Z0-9_-]*)\n([\s\S]*?)```/g);
       let out = "";
@@ -4471,6 +4710,7 @@
     });
     window.addEventListener("resize", () => {
       closeCxDd();
+      if (document.getElementById("mobile-actions-popover").classList.contains("show")) positionHeaderMenu();
       updateSegSlider("insp-tabs", "insp-tab-slider");
       updateSegSlider("cc-tabs", "cc-tab-slider");
     });
@@ -4654,19 +4894,22 @@
       }
       if (inspTab === "changes") {
         const fullQ = changesOpts.loadFullFiles ? "?full=1" : "";
-        if (changesScope === "git" && (!gitChangesCache || gitChangesCache.threadId !== currentThreadId)) {
+        const staleGit = !gitChangesCache || gitChangesCache.threadId !== currentThreadId || Date.now() - (gitChangesCache.fetchedAt || 0) > 3000;
+        if (changesScope === "git" && staleGit) {
           body.innerHTML = `<div style="padding:18px;color:var(--text-dim);font-size:13px;">Loading git diff...</div>`;
           try {
             const res = await api(`/api/threads/${currentThreadId}/changes${fullQ}`);
             if (mySeq !== inspRenderSeq) return;
             gitChangesCache = res;
             gitChangesCache.threadId = currentThreadId;
+            gitChangesCache.fetchedAt = Date.now();
           } catch (e) { gitChangesCache = { files: [], isGitRepo: false }; }
-        } else if (!gitChangesCache || gitChangesCache.threadId !== currentThreadId) {
+        } else if (staleGit) {
           api(`/api/threads/${currentThreadId}/changes${fullQ}`).then(res => {
             if (mySeq !== inspRenderSeq) return;
             gitChangesCache = res;
             gitChangesCache.threadId = currentThreadId;
+            gitChangesCache.fetchedAt = Date.now();
             const b = document.getElementById("insp-branch-pill");
             if (b && res.branch) { b.textContent = res.branch; b.style.display = "inline-flex"; }
           }).catch(() => {});
@@ -4897,7 +5140,7 @@
           </div>` : "";
 
         const agentMsgs = allItems.filter(it => it?.type === "agentMessage" && it.text?.trim());
-        const msgsHtml = agentMsgs.map(m => `<div class="msg-assistant md-prose" style="font-size:14px;">${renderMarkdown(m.text)}</div>`).join("");
+        const msgsHtml = agentMsgs.map(m => `<div class="msg-assistant md-prose" style="font-size:14px;">${renderAssistantMarkdown(m.text)}</div>`).join("");
 
         box.innerHTML = workedHtml + (msgsHtml || `<div style="color:var(--text-dim);font-size:13px;padding-top:10px;">No response messages recorded yet.</div>`);
       } catch (e) { box.textContent = "Failed: " + e.message; }
@@ -4994,7 +5237,7 @@
         const provs = controlData.providers || [];
         const wsVal = cfg.web_search || "live";
         const modOpts = availableModels.map(m => ({ value: m.id, label: `${m.label} (${m.id})` }));
-        const effOpts = EFFORTS.map(ef => ({ value: ef, label: prettyEffortName(ef) }));
+        const effOpts = modelEfforts().map(ef => ({ value: ef, label: prettyEffortName(ef) }));
         const provOpts = provs.map(p => ({ value: p.id, label: `${p.name || p.id} — ${p.baseUrl || ""}` }));
         if (!provs.some(p => p.id === cfg.model_provider) && cfg.model_provider) provOpts.unshift({ value: cfg.model_provider, label: cfg.model_provider });
         const wsOpts = [{ value: "live", label: "Live" }, { value: "cached", label: "Cached" }, { value: "disabled", label: "Disabled" }];

@@ -94,6 +94,21 @@ class BackendTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(rpc.call_args.args[1]["input"],
                                  [{"type": "localImage", "path": uploaded["path"]}])
 
+    async def test_turn_start_sets_the_selected_approval_and_sandbox_policy(self):
+        rpc = AsyncMock(return_value={"turn": {"id": "turn"}})
+        with patch.object(server, "_ensure_writable_thread", AsyncMock(return_value=("thread", None))), \
+             patch.object(server.bridge, "request", rpc):
+            for approval, expected in [
+                ("never", {"type": "dangerFullAccess"}),
+                ("on-request", {"type": "workspaceWrite", "networkAccess": False}),
+                ("untrusted", {"type": "workspaceWrite", "networkAccess": False}),
+            ]:
+                response = await self.client.post("/api/threads/thread/send", json={"text": "hello", "approvalPolicy": approval})
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual(rpc.call_args.args[0], "turn/start")
+                self.assertEqual(rpc.call_args.args[1]["approvalPolicy"], approval)
+                self.assertEqual(rpc.call_args.args[1]["sandboxPolicy"], expected)
+
     async def test_invalid_uploads_are_client_errors_and_write_nothing(self):
         for payload, code in [([], 400), ({"dataBase64": "!bad!"}, 400),
                                ({"dataBase64": ""}, 400), ({"dataBase64": 7}, 400),
@@ -128,6 +143,56 @@ class BackendTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual((await client.get("/api/local-image?path=x.png")).status_code, 401)
             token = server.make_session_token("test-pin")
             self.assertEqual((await client.get("/api/local-image?path=x.png&token=" + token)).status_code, 404)
+
+    async def test_pending_request_ids_preserve_jsonrpc_type_and_expose_ui_id(self):
+        pending = server.CodexAppServerBridge._pending_request(42, "item/tool/requestUserInput", {
+            "questions": [{"id": "q1"}], "threadId": "thread",
+        })
+        self.assertEqual(pending["id"], 42)
+        self.assertEqual(pending["requestId"], "42")
+        self.assertEqual(pending["kind"], "user_input")
+        self.assertEqual(server.CodexAppServerBridge._request_kind("item/permissions/requestApproval"), "unsupported")
+
+    async def test_approval_responder_validates_typed_payloads_and_preserves_pending_on_error(self):
+        stream = SimpleNamespace(write=Mock(), drain=AsyncMock())
+        server.bridge.proc = SimpleNamespace(stdin=stream)
+        server.bridge.pending_approvals["42"] = server.CodexAppServerBridge._pending_request(42,
+            "item/tool/requestUserInput", {"questions": [{"id": "q1"}], "threadId": "thread"})
+        with patch.object(server.bridge, "broadcast", AsyncMock()):
+            for payload in [{}, {"decision": "accept"}, {"answers": {}}, {"answers": {"q1": {"answers": [""]}}}]:
+                response = await self.client.post("/api/approvals/42", json=payload)
+                self.assertEqual(response.status_code, 400)
+                self.assertIn("42", server.bridge.pending_approvals)
+            response = await self.client.post("/api/approvals/42", json={"answers": {"q1": {"answers": ["yes"]}}})
+        self.assertEqual(response.status_code, 200)
+        wire = json.loads(stream.write.call_args.args[0].decode())
+        self.assertEqual(wire["id"], 42)
+        self.assertEqual(wire["result"], {"answers": {"q1": {"answers": ["yes"]}}})
+        self.assertNotIn("42", server.bridge.pending_approvals)
+
+    async def test_unsupported_approval_types_cannot_be_misreported_as_approved(self):
+        stream = SimpleNamespace(write=Mock(), drain=AsyncMock())
+        server.bridge.proc = SimpleNamespace(stdin=stream)
+        server.bridge.pending_approvals["unknown"] = server.CodexAppServerBridge._pending_request(
+            "unknown", "item/permissions/requestApproval", {"reason": "permissions"})
+        response = await self.client.post("/api/approvals/unknown", json={"decision": "accept"})
+        self.assertEqual(response.status_code, 409)
+        stream.write.assert_not_called()
+        self.assertIn("unknown", server.bridge.pending_approvals)
+
+    async def test_approval_decision_is_enum_validated(self):
+        stream = SimpleNamespace(write=Mock(), drain=AsyncMock())
+        server.bridge.proc = SimpleNamespace(stdin=stream)
+        server.bridge.pending_approvals["request"] = server.CodexAppServerBridge._pending_request(
+            "request", "item/commandExecution/requestApproval", {"command": "git status"})
+        with patch.object(server.bridge, "broadcast", AsyncMock()):
+            for decision in ["grant-all", "acceptWithExecpolicyAmendment"]:
+                response = await self.client.post("/api/approvals/request", json={"decision": decision})
+                self.assertEqual(response.status_code, 400)
+                self.assertIn("request", server.bridge.pending_approvals)
+            response = await self.client.post("/api/approvals/request", json={"decision": "acceptForSession"})
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(json.loads(stream.write.call_args.args[0].decode())["result"], {"decision": "acceptForSession"})
 
     async def test_rollout_partial_unicode_line_and_truncation(self):
         path = self.root / "rollout.jsonl"

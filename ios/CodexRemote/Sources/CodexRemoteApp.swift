@@ -6,6 +6,8 @@ import WebKit
 
 @main
 struct CodexRemoteApp: App {
+    @UIApplicationDelegateAdaptor(CodexAppDelegate.self) private var appDelegate
+
     var body: some Scene {
         WindowGroup {
             ContentView()
@@ -231,6 +233,7 @@ struct ContentView: View {
 
 struct CodexWebView: UIViewRepresentable {
     private static let settingsHandler = "codexHostSettings"
+    private static let notificationsHandler = "codexNotifications"
     let url: URL
     let nonce: UUID
     let onError: (String?) -> Void
@@ -246,6 +249,7 @@ struct CodexWebView: UIViewRepresentable {
         cfg.defaultWebpagePreferences.allowsContentJavaScript = true
         cfg.ignoresViewportScaleLimits = true
         cfg.userContentController.add(context.coordinator, name: Self.settingsHandler)
+        cfg.userContentController.add(context.coordinator, name: Self.notificationsHandler)
         cfg.userContentController.addUserScript(WKUserScript(source: """
             (() => {
                 const button = document.getElementById('native-host-settings');
@@ -263,6 +267,7 @@ struct CodexWebView: UIViewRepresentable {
         wv.navigationDelegate = context.coordinator
         wv.uiDelegate = context.coordinator
         context.coordinator.lastNonce = nonce
+        CodexNotifications.shared.attach(to: wv, serverURL: url)
         wv.load(URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 20))
         return wv
     }
@@ -271,18 +276,22 @@ struct CodexWebView: UIViewRepresentable {
         context.coordinator.parent = self
         if context.coordinator.lastNonce != nonce {
             context.coordinator.lastNonce = nonce
+            CodexNotifications.shared.attach(to: wv, serverURL: url)
             wv.load(URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 20))
         }
     }
 
     static func dismantleUIView(_ wv: WKWebView, coordinator: Coordinator) {
         wv.configuration.userContentController.removeScriptMessageHandler(forName: settingsHandler)
+        wv.configuration.userContentController.removeScriptMessageHandler(forName: notificationsHandler)
+        CodexNotifications.shared.detach(from: wv)
         coordinator.cancelDialog()
         wv.navigationDelegate = nil
         wv.uiDelegate = nil
         wv.stopLoading()
     }
 
+    @MainActor
     final class Coordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler {
         var parent: CodexWebView
         var lastNonce: UUID?
@@ -294,6 +303,10 @@ struct CodexWebView: UIViewRepresentable {
         }
 
         func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+            if message.name == CodexWebView.notificationsHandler {
+                CodexNotifications.shared.receive(message)
+                return
+            }
             guard message.name == CodexWebView.settingsHandler,
                   message.body as? String == "open",
                   message.frameInfo.isMainFrame,
@@ -311,10 +324,12 @@ struct CodexWebView: UIViewRepresentable {
         }
 
         func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
+            CodexNotifications.shared.pageStarted(in: webView)
             parent.onError(nil)
         }
 
         func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+            CodexNotifications.shared.pageFinished(in: webView)
             parent.onError(nil)
         }
 
@@ -334,6 +349,7 @@ struct CodexWebView: UIViewRepresentable {
         }
 
         func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+            CodexNotifications.shared.pageStarted(in: webView)
             cancelDialog()
             parent.onError("The page stopped responding. Retry to reconnect to your server.")
         }

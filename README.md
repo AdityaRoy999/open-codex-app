@@ -33,4 +33,6 @@ npm test --prefix tests
 python -m unittest discover -s tests -p 'test_*.py'
 ```
 
-The checks cover attachment previews and retries, sending images, chat rendering, stream recovery, and isolated backend behavior. GitHub Actions runs these checks before building the iOS app. They do not replace a real iPhone installation test.
+The checks cover attachment previews and retries, chat rendering, stream recovery, request and approval handling, notifications, and isolated backend behavior. GitHub Actions runs these checks before building the iOS app. They do not replace a real iPhone installation test.
+
+Completion notifications are opt-in from the mobile Actions menu. They work while the iOS app is connected to the host; a suspended app cannot receive a live WebSocket completion without a separate push-notification service.

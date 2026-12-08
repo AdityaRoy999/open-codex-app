@@ -196,6 +196,7 @@ class CodexAppServerBridge:
         self.next_id: int = 1
         self.pending: Dict[int, asyncio.Future] = {}
         self.pending_approvals: Dict[str, Dict[str, Any]] = {}
+        self._responding_requests: Set[str] = set()
         self.ws_clients: Set[WebSocket] = set()
         self._ws_queues: Dict[WebSocket, asyncio.Queue] = {}
         self._ws_tasks: Dict[WebSocket, asyncio.Task] = {}
@@ -206,6 +207,31 @@ class CodexAppServerBridge:
         self.initialized = False
         self.codex_exe = "codex"
         self.server_info: Dict[str, Any] = {}
+
+    @staticmethod
+    def _request_kind(method: str) -> str:
+        if method == "item/tool/requestUserInput":
+            return "user_input"
+        if method in {
+            "item/commandExecution/requestApproval",
+            "item/fileChange/requestApproval",
+            "execCommandApproval",
+            "applyPatchApproval",
+        }:
+            return "approval"
+        return "unsupported"
+
+    @classmethod
+    def _pending_request(cls, request_id: Any, method: str, params: Any) -> Dict[str, Any]:
+        request_key = str(request_id)
+        return {
+            "id": request_id,
+            "requestId": request_key,
+            "method": method,
+            "kind": cls._request_kind(method),
+            "params": params if isinstance(params, dict) else {},
+            "createdAt": time.time(),
+        }
 
     async def start(self):
         async with self.lock:
@@ -294,18 +320,15 @@ class CodexAppServerBridge:
                         else:
                             fut.set_result(msg.get("result"))
                 elif "id" in msg and "method" in msg:
-                    # Server-initiated request (e.g., approval request)
+                    # Server-initiated approval or user-input request.
                     req_key = str(msg["id"])
-                    self.pending_approvals[req_key] = {
-                        "id": msg["id"],
-                        "method": msg["method"],
-                        "params": msg.get("params", {}),
-                        "createdAt": time.time(),
-                    }
+                    pending = self._pending_request(msg["id"], msg["method"], msg.get("params", {}))
+                    self.pending_approvals[req_key] = pending
                     await self.broadcast({
                         "type": "approval_request",
                         "requestId": req_key,
                         "method": msg["method"],
+                        "kind": pending["kind"],
                         "params": msg.get("params", {}),
                     })
                 elif "method" in msg:
@@ -362,15 +385,45 @@ class CodexAppServerBridge:
             await self.start()
         return await self._raw_request(method, params, timeout=timeout)
 
-    async def respond_approval(self, request_key: str, decision_payload: Dict[str, Any]):
-        req = self.pending_approvals.pop(request_key, None)
+    async def respond_approval(self, request_key: str, response_payload: Dict[str, Any]):
+        req = self.pending_approvals.get(request_key)
         if not req:
             raise HTTPException(status_code=404, detail="Approval request not found or already resolved")
+        if req["kind"] == "unsupported":
+            raise HTTPException(status_code=409, detail="This request type is not supported by the mobile controls")
+        if request_key in self._responding_requests:
+            raise HTTPException(status_code=409, detail="A response for this request is already being sent")
+        if not isinstance(response_payload, dict):
+            raise HTTPException(status_code=400, detail="Response must be a JSON object")
+        if req["kind"] == "user_input":
+            questions = req.get("params", {}).get("questions", [])
+            question_ids = {q.get("id") for q in questions if isinstance(q, dict) and isinstance(q.get("id"), str)}
+            answers = response_payload.get("answers")
+            if (set(response_payload) != {"answers"} or not question_ids or
+                    not isinstance(answers, dict) or set(answers) != question_ids):
+                raise HTTPException(status_code=400, detail="Provide an answer for each requested question")
+            for answer in answers.values():
+                values = answer.get("answers") if isinstance(answer, dict) else None
+                if (not isinstance(values, list) or not values or len(values) > 20 or
+                        any(not isinstance(value, str) or not value.strip() or len(value) > 4000 for value in values)):
+                    raise HTTPException(status_code=400, detail="Answers must be non-empty lists of short text values")
+        else:
+            if (set(response_payload) != {"decision"} or
+                    response_payload.get("decision") not in {"accept", "acceptForSession", "decline", "cancel"}):
+                raise HTTPException(status_code=400, detail="Unsupported approval decision")
         if not self.proc or not self.proc.stdin:
             raise HTTPException(status_code=503, detail="app-server not running")
-        msg = {"jsonrpc": "2.0", "id": req["id"], "result": decision_payload}
-        self.proc.stdin.write((json.dumps(msg) + "\n").encode("utf-8"))
-        await self.proc.stdin.drain()
+        msg = {"jsonrpc": "2.0", "id": req["id"], "result": response_payload}
+        self._responding_requests.add(request_key)
+        try:
+            self.proc.stdin.write((json.dumps(msg) + "\n").encode("utf-8"))
+            await self.proc.stdin.drain()
+        except Exception:
+            # Keep the request visible so the caller can retry after recovery.
+            raise HTTPException(status_code=503, detail="Could not send the response to Codex")
+        finally:
+            self._responding_requests.discard(request_key)
+        self.pending_approvals.pop(request_key, None)
         await self.broadcast({"type": "approval_resolved", "requestId": request_key})
 
     def add_client(self, ws: WebSocket):
@@ -1254,6 +1307,7 @@ async def _api_threads(request: Request):
                 "status": {"type": "active" if tid in watcher.active_threads else "idle"},
                 "tokensUsed": row.get("tokens_used") or row.get("tokensUsed") or 0,
                 "model": row.get("model"),
+                "reasoningEffort": row.get("reasoning_effort") or row.get("reasoningEffort"),
                 "projectId": pid,
                 "projectName": proj_by_id[pid]["name"] if pid and pid in proj_by_id else None,
                 "isPinned": tid in pinned_set,
@@ -1587,6 +1641,10 @@ async def api_thread_send(thread_id: str, request: Request):
         "threadId": active_tid,
         "input": user_input,
         "approvalPolicy": approval_policy,
+        # A loaded Desktop thread can keep its previous sandbox. Specify the
+        # requested mode at turn start so approval UI changes have real effect.
+        "sandboxPolicy": ({"type": "dangerFullAccess"} if approval_policy == "never" else
+                          {"type": "workspaceWrite", "networkAccess": False}),
     }
     if model:
         turn_params["model"] = model
@@ -2159,9 +2217,11 @@ async def api_thread_compact(thread_id: str, request: Request):
 @app.post("/api/approvals/{request_id}")
 async def api_approval_respond(request_id: str, request: Request):
     require_auth(request)
-    body = await request.json()
-    decision = body.get("decision", "accept")
-    await bridge.respond_approval(request_id, {"decision": decision})
+    try:
+        body = await request.json()
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Invalid response JSON")
+    await bridge.respond_approval(request_id, body)
     return {"ok": True}
 
 
