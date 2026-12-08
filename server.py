@@ -275,7 +275,7 @@ def _validate_approval_response(method: str, response: Dict[str, Any]):
         return
 
     if method == "item/commandExecution/requestApproval":
-        if decision in {"accept", "acceptForSession", "decline", "cancel"}:
+        if isinstance(decision, str) and decision in {"accept", "acceptForSession", "decline", "cancel"}:
             return
         if isinstance(decision, dict) and set(decision) == {"acceptWithExecpolicyAmendment"}:
             amendment = decision["acceptWithExecpolicyAmendment"]
@@ -293,7 +293,7 @@ def _validate_approval_response(method: str, response: Dict[str, Any]):
         raise HTTPException(status_code=400, detail="Unsupported command approval decision")
 
     if method in {"execCommandApproval", "applyPatchApproval"}:
-        if decision in {"approved", "approved_for_session", "timed_out", "abort"}:
+        if isinstance(decision, str) and decision in {"approved", "approved_for_session", "timed_out", "abort"}:
             return
         if isinstance(decision, dict) and set(decision) == {"approved_execpolicy_amendment"}:
             amendment = decision["approved_execpolicy_amendment"]
@@ -420,8 +420,9 @@ class CodexAppServerBridge:
             self.pending_approvals.pop(k, None)
             await self.broadcast({"type": "approval_resolved", "requestId": k})
         cancelled = []
+        current_task = asyncio.current_task()
         for t in (self.reader_task, self.stderr_task):
-            if t and not t.done():
+            if t and t is not current_task and not t.done():
                 t.cancel()
                 cancelled.append(t)
         if cancelled:
@@ -497,6 +498,8 @@ class CodexAppServerBridge:
                     })
                 elif "method" in msg:
                     params = msg.get("params") or {}
+                    if not isinstance(params, dict):
+                        params = {}
                     tid = params.get("threadId") or (params.get("thread") or {}).get("id")
                     if msg["method"] == "thread/tokenUsage/updated" and tid and isinstance(params.get("tokenUsage"), dict):
                         self.token_usage[tid] = {"tokenUsage": params["tokenUsage"], "turnId": params.get("turnId"),
@@ -754,31 +757,48 @@ class ThreadWorkerPool:
             if (self._standby and self._standby.initialized and
                     self._standby.proc and self._standby.proc.returncode is None):
                 return
+            stale = self._standby
+            self._standby = None
+            if stale is not None:
+                await self._close_worker(stale)
             w = self._alloc_worker()
             try:
                 await w.start()
                 self._standby = w
             except BaseException:
-                await w._cleanup_proc()
+                await self._close_worker(w)
                 raise
 
     def _schedule_standby(self):
         if not self._standby_task or self._standby_task.done():
             self._standby_task = asyncio.create_task(self.ensure_standby())
+            self._standby_task.add_done_callback(self._consume_standby_task)
+
+    @staticmethod
+    def _consume_standby_task(task: asyncio.Task):
+        try:
+            task.exception()
+        except (asyncio.CancelledError, Exception):
+            pass
 
     async def _pop_or_start_worker(self) -> CodexAppServerBridge:
         w: Optional[CodexAppServerBridge] = None
+        stale: Optional[CodexAppServerBridge] = None
         async with self._standby_lock:
             cand = self._standby
+            self._standby = None
             if cand and cand.initialized and cand.proc and cand.proc.returncode is None:
-                self._standby = None
                 w = cand
+            else:
+                stale = cand
+        if stale is not None:
+            await self._close_worker(stale)
         if w is None:
             w = self._alloc_worker()
             try:
                 await w.start()
             except BaseException:
-                await w._cleanup_proc()
+                await self._close_worker(w)
                 raise
         self._schedule_standby()
         return w
@@ -898,6 +918,8 @@ class ThreadWorkerPool:
 
     async def _close_worker(self, worker: CodexAppServerBridge):
         wid = worker.worker_id
+        if self._standby is worker:
+            self._standby = None
         existing_close = self._closing.get(wid)
         if existing_close and not existing_close.done():
             await asyncio.shield(existing_close)
@@ -995,14 +1017,21 @@ class ThreadWorkerPool:
         self._standby_task = None
         if standby_task and not standby_task.done():
             standby_task.cancel()
+        release_tasks = list(self._release_tasks.values())
+        self._release_tasks.clear()
+        for task in release_tasks:
+            if not task.done():
+                task.cancel()
         standby = self._standby
         self._standby = None
         workers = {id(w): w for w in self.workers.values()}.values()
         tasks = [self._close_worker(w) for w in workers]
         if standby is not None:
-            tasks.append(standby._cleanup_proc())
+            tasks.append(self._close_worker(standby))
         if standby_task is not None:
             tasks.append(asyncio.gather(standby_task, return_exceptions=True))
+        if release_tasks:
+            tasks.append(asyncio.gather(*release_tasks, return_exceptions=True))
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
 
@@ -2173,6 +2202,39 @@ async def _desktop_collaboration_modes() -> Dict[str, Any]:
     return await _singleflight("desktop_collaboration_modes", load)
 
 
+def _usage_total_tokens(thread_usage: Any) -> Optional[int]:
+    if not isinstance(thread_usage, dict):
+        return None
+    total = 0
+    found = False
+    for group in thread_usage.get("groups") or []:
+        if not isinstance(group, dict):
+            continue
+        value = group.get("totalTokens")
+        if type(value) is int and value >= 0:
+            total += value
+            found = True
+    return total if found else None
+
+
+async def _read_thread_usage(thread_id: str) -> Optional[Dict[str, Any]]:
+    try:
+        result = await bridge.request("account/usage/read", {"threadId": thread_id}, timeout=8.0)
+    except (RuntimeError, TimeoutError):
+        result = None
+    thread_usage = result.get("threadUsage") if isinstance(result, dict) else None
+    if isinstance(thread_usage, dict):
+        usage: Dict[str, Any] = {"threadUsage": thread_usage, "source": "account/usage/read"}
+        total = _usage_total_tokens(thread_usage)
+        if total is not None:
+            usage["totalTokens"] = total
+        return usage
+    cached = bridge.token_usage.get(thread_id)
+    if isinstance(cached, dict):
+        return cached
+    return None
+
+
 @app.get("/api/desktop-controls")
 async def api_desktop_controls(request: Request):
     require_auth(request)
@@ -2204,7 +2266,7 @@ async def api_desktop_context(thread_id: str, request: Request):
     result = await bridge.request("thread/read", {"threadId": thread_id, "includeTurns": True}, timeout=12.0)
     thread = result.get("thread") or {}
     active = next((t.get("id") for t in reversed(thread.get("turns") or []) if t.get("status") == "inProgress"), None)
-    observed = bridge.token_usage.get(thread_id)
+    observed = await _read_thread_usage(thread_id)
     return {"threadId": thread_id, "activeTurnId": active, "status": thread.get("status"),
             "canAcceptDirectInput": thread.get("canAcceptDirectInput"), "model": thread.get("model"),
             "reasoningEffort": thread.get("reasoningEffort"), "cwd": thread.get("cwd"),
@@ -2527,13 +2589,15 @@ async def api_thread_status(thread_id: str, request: Request):
         cfg = cfg_res.get("config", {})
     except Exception:
         pass
+    observed_usage = await _read_thread_usage(thread_id)
+    observed_total = observed_usage.get("totalTokens") if isinstance(observed_usage, dict) else None
     return {
         "threadId": thread_id,
         "name": th.get("name") or db_row.get("name"),
         "cwd": th.get("cwd") or db_row.get("cwd"),
         "model": th.get("model") or db_row.get("model") or cfg.get("model"),
         "effort": cfg.get("model_reasoning_effort"),
-        "tokensUsed": db_row.get("tokens_used") or 0,
+        "tokensUsed": observed_total if type(observed_total) is int else (db_row.get("tokens_used") or 0),
         "rateLimits": rate_limits,
         "proxy": await asyncio.to_thread(check_proxy_health),
     }

@@ -57,6 +57,14 @@ class FakeWorkerPool:
         return False
 
 
+class StubWorker:
+    def __init__(self, worker_id=1):
+        self.worker_id = worker_id
+        self.initialized = True
+        self.proc = SimpleNamespace(returncode=None)
+        self._cleanup_proc = AsyncMock()
+
+
 class BackendTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.temp = tempfile.TemporaryDirectory()
@@ -206,13 +214,122 @@ class BackendTests(unittest.IsolatedAsyncioTestCase):
         server.bridge.pending_approvals["request"] = server.CodexAppServerBridge._pending_request(
             "request", "item/commandExecution/requestApproval", {"command": "git status"})
         with patch.object(server.bridge, "broadcast", AsyncMock()):
-            for decision in ["grant-all", "acceptWithExecpolicyAmendment"]:
+            for decision in ["grant-all", {"acceptWithExecpolicyAmendment": {}}]:
                 response = await self.client.post("/api/approvals/request", json={"decision": decision})
                 self.assertEqual(response.status_code, 400)
                 self.assertIn("request", server.bridge.pending_approvals)
             response = await self.client.post("/api/approvals/request", json={"decision": "acceptForSession"})
         self.assertEqual(response.status_code, 200)
         self.assertEqual(json.loads(stream.write.call_args.args[0].decode())["result"], {"decision": "acceptForSession"})
+
+    async def test_approval_namespaces_use_their_installed_response_shapes(self):
+        stream = SimpleNamespace(write=Mock(), drain=AsyncMock())
+        server.bridge.proc = SimpleNamespace(stdin=stream)
+        with patch.object(server.bridge, "broadcast", AsyncMock()):
+            server.bridge.pending_approvals["current"] = server.CodexAppServerBridge._pending_request(
+                1, "item/commandExecution/requestApproval", {})
+            response = await self.client.post("/api/approvals/current", json={
+                "decision": {"acceptWithExecpolicyAmendment": {"execpolicy_amendment": ["rule"]}}})
+            self.assertEqual(response.status_code, 200)
+            server.bridge.pending_approvals["legacy"] = server.CodexAppServerBridge._pending_request(
+                2, "execCommandApproval", {})
+            response = await self.client.post("/api/approvals/legacy", json={"decision": "approved"})
+            self.assertEqual(response.status_code, 200)
+            server.bridge.pending_approvals["wrong-shape"] = server.CodexAppServerBridge._pending_request(
+                3, "item/commandExecution/requestApproval", {})
+            response = await self.client.post("/api/approvals/wrong-shape", json={"decision": "approved"})
+            self.assertEqual(response.status_code, 400)
+        self.assertEqual(json.loads(stream.write.call_args_list[0].args[0].decode())["result"], {
+            "decision": {"acceptWithExecpolicyAmendment": {"execpolicy_amendment": ["rule"]}}})
+        self.assertEqual(json.loads(stream.write.call_args_list[1].args[0].decode())["result"], {"decision": "approved"})
+
+    async def test_permission_response_accepts_protocol_optional_fields_and_default_scope(self):
+        stream = SimpleNamespace(write=Mock(), drain=AsyncMock())
+        server.bridge.proc = SimpleNamespace(stdin=stream)
+        requested = {"network": {"enabled": True}, "fileSystem": {"entries": []}}
+        server.bridge.pending_approvals["permissions"] = server.CodexAppServerBridge._pending_request(
+            "permissions", "item/permissions/requestApproval", {"permissions": requested})
+        with patch.object(server.bridge, "broadcast", AsyncMock()):
+            response = await self.client.post("/api/approvals/permissions", json={
+                "permissions": requested, "strictAutoReview": False})
+        self.assertEqual(response.status_code, 200)
+        wire = json.loads(stream.write.call_args.args[0].decode())
+        self.assertEqual(wire["result"], {"permissions": requested, "strictAutoReview": False})
+
+    async def test_desktop_context_reads_thread_usage_from_app_server(self):
+        thread_usage = {"threadId": "thread", "groups": [{"totalTokens": 1234}]}
+        calls = []
+
+        async def rpc(method, params=None, timeout=30.0):
+            calls.append((method, params))
+            if method == "thread/read":
+                return {"thread": {"id": "thread", "turns": [], "status": {"type": "idle"}}}
+            if method == "account/usage/read":
+                return {"threadUsage": thread_usage}
+            raise AssertionError(method)
+
+        with patch.object(server.bridge, "request", AsyncMock(side_effect=rpc)):
+            response = await self.client.get("/api/threads/thread/desktop-context")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["usage"]["source"], "account/usage/read")
+        self.assertEqual(response.json()["usage"]["totalTokens"], 1234)
+        self.assertEqual([method for method, _ in calls], ["thread/read", "account/usage/read"])
+
+    async def test_worker_pool_holds_thread_lock_until_session_exit(self):
+        pool = server.ThreadWorkerPool(server.bridge)
+        worker = StubWorker()
+        pool.POST_TURN_RELEASE_DELAY = 3600.0
+        with patch.object(pool, "_pop_or_start_worker", AsyncMock(return_value=worker)):
+            entered = asyncio.Event()
+            release = asyncio.Event()
+            second_entered = asyncio.Event()
+
+            async def first():
+                async with pool.session("thread", mark_persisted=True):
+                    entered.set()
+                    await release.wait()
+
+            async def second():
+                await entered.wait()
+                async with pool.session("thread"):
+                    second_entered.set()
+
+            first_task = asyncio.create_task(first())
+            second_task = asyncio.create_task(second())
+            await asyncio.wait_for(entered.wait(), 1.0)
+            await asyncio.sleep(0.02)
+            self.assertFalse(second_entered.is_set())
+            release.set()
+            await asyncio.wait_for(asyncio.gather(first_task, second_task), 1.0)
+            self.assertTrue(second_entered.is_set())
+        for task in list(pool._release_tasks.values()):
+            task.cancel()
+        await asyncio.gather(*pool._release_tasks.values(), return_exceptions=True)
+
+    async def test_worker_pool_cleans_failed_stub_start(self):
+        pool = server.ThreadWorkerPool(server.bridge)
+        with patch.object(server.CodexAppServerBridge, "start", AsyncMock(side_effect=RuntimeError("stub failure"))):
+            with self.assertRaisesRegex(RuntimeError, "stub failure"):
+                await pool._pop_or_start_worker()
+        self.assertEqual(pool._worker_threads, {})
+        self.assertEqual(pool._busy_ops, {})
+        self.assertEqual(pool._worker_locks, {})
+
+    async def test_worker_pool_release_all_cancels_delayed_cleanup_tasks(self):
+        pool = server.ThreadWorkerPool(server.bridge)
+        worker = StubWorker()
+        pool._worker_threads[worker.worker_id] = set()
+        pool._busy_ops[worker.worker_id] = 0
+        pool._active_turns[worker.worker_id] = set()
+        pool._finished_turns[worker.worker_id] = set()
+        pool._compact_seq[worker.worker_id] = 0
+        pool._worker_locks[worker.worker_id] = asyncio.Lock()
+        delayed = asyncio.create_task(asyncio.sleep(60))
+        pool._release_tasks[worker.worker_id] = delayed
+        pool.workers["thread"] = worker
+        await pool.release_all()
+        self.assertTrue(delayed.cancelled())
+        self.assertEqual(pool._release_tasks, {})
 
     async def test_rollout_partial_unicode_line_and_truncation(self):
         path = self.root / "rollout.jsonl"

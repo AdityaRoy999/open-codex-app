@@ -1,4 +1,4 @@
-.modal.desktop-controls-modal {
+.dialog-backdrop.desktop-controls-modal {
   position: fixed;
   inset: 0;
   z-index: 1200;
@@ -9,10 +9,10 @@
   animation: desktop-controls-fade-in 160ms ease-out both;
 }
 
-.modal.desktop-controls-modal[hidden] { display: none; }
+.dialog-backdrop.desktop-controls-modal[hidden] { display: none; }
 .desktop-controls-backdrop { position: absolute; inset: 0; }
 
-.dialog.desktop-controls-dialog {
+.dialog-card.desktop-controls-dialog {
   position: relative;
   width: min(720px, 100%);
   max-height: min(760px, calc(100vh - 48px));

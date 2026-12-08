@@ -93,6 +93,9 @@
 
   function getCollaborationMode() {
     var remote = getRemoteState();
+    if (typeof remote.planMode === 'boolean') {
+      return remote.planMode ? 'plan' : state.selectedMode;
+    }
     if (remote.planMode !== undefined && remote.planMode !== null && remote.planMode !== '') {
       return remote.planMode;
     }
@@ -154,7 +157,10 @@
   }
 
   function invokeHook(names, args, routeAction) {
-    var hook = getHook(names);
+    var api = getApi();
+    var action = routeAction || inferRouteAction(names);
+    var routeFirst = typeof api === 'function' && Boolean(action);
+    var hook = routeFirst ? null : getHook(names);
     if (hook) {
       try {
         return Promise.resolve(hook.apply(null, args || []));
@@ -163,8 +169,6 @@
       }
     }
 
-    var api = getApi();
-    var action = routeAction || inferRouteAction(names);
     if (typeof api !== 'function' || !action) {
       return Promise.reject(new Error('The requested host action is unavailable.'));
     }
@@ -256,7 +260,7 @@
   function isPermissionRequest(request) {
     return Boolean(request && (
       request.profile ||
-      /permission|approval|sandbox|grant|access/.test(request.action)
+      /permission/.test(request.action)
     ));
   }
 
@@ -355,7 +359,7 @@
   function hostOpenModal(modal, options) {
     if (typeof global.openModal !== 'function') return;
     try {
-      global.openModal(modal, options || {});
+      global.openModal(IDS.modal);
     } catch (error) {
       // The host hook is optional; the module keeps its dialog accessible.
     }
@@ -364,7 +368,7 @@
   function hostCloseModal(modal) {
     if (typeof global.closeModal !== 'function') return;
     try {
-      global.closeModal(modal);
+      global.closeModal(IDS.modal);
     } catch (error) {
       // The module still restores its own modal state.
     }
@@ -374,7 +378,7 @@
     var documentObject = getDocument();
     var modal = documentObject.createElement('div');
     modal.id = IDS.modal;
-    modal.className = 'modal desktop-controls-modal';
+    modal.className = 'dialog-backdrop desktop-controls-modal';
     modal.setAttribute('role', 'dialog');
     modal.setAttribute('aria-modal', 'true');
     modal.setAttribute('aria-hidden', 'true');
@@ -382,7 +386,7 @@
     modal.hidden = true;
     modal.innerHTML = [
       '<div class="modal-backdrop desktop-controls-backdrop" data-modal-close="true"></div>',
-      '<div class="dialog desktop-controls-dialog" role="document">',
+      '<div class="dialog-card desktop-controls-dialog" role="document">',
       '<header class="desktop-controls-dialog-header">',
       '<div><p class="desktop-controls-eyebrow">Desktop controls</p>',
       '<h2 class="desktop-controls-title"></h2></div>',
@@ -446,10 +450,21 @@
     state.modal.setAttribute('aria-hidden', 'false');
     state.modal.dataset.title = title;
     bindModalEvents();
+    queryAll('form', state.modal).forEach(function(form) {
+      form.addEventListener('submit', function(event) {
+        if (event.__desktopControlsHandled) return;
+        event.__desktopControlsHandled = true;
+        event.preventDefault();
+        if (form.dataset.action === 'search') runSearch();
+        else if (form.dataset.action === 'send-message') sendMessage();
+        else if (form.dataset.action === 'steer-subagent') steerSubagent(getRemoteState().activeSubagentId || getRemoteState().subagentId);
+      });
+    });
     renderTabs();
     renderModeSelect();
     renderRequestCard();
     hostOpenModal(state.modal, settings);
+    loadCapabilities();
     var first = focusableElements(state.modal)[0];
     if (first) first.focus();
     else state.modal.focus();
@@ -469,8 +484,12 @@
 
   function availableModes() {
     var remote = getRemoteState();
-    var configured = remote.collaborationModes || remote.availableModes;
-    var modes = Array.isArray(configured) ? configured.slice() : ['plan', 'execute'];
+    var configured = remote.collaborationModes || remote.availableModes || state.availableModes;
+    var modes = Array.isArray(configured)
+      ? configured.map(function(mode) {
+          return mode && typeof mode === 'object' ? mode.mode : mode;
+        })
+      : [];
     var current = getCollaborationMode();
     if (current && modes.indexOf(current) < 0) modes.unshift(current);
     return modes.filter(function(mode) { return toText(mode).trim(); });
@@ -490,6 +509,26 @@
     select.value = current ? toText(current) : '';
   }
 
+  async function loadCapabilities() {
+    var remote = getRemoteState();
+    if (remote.collaborationModes || remote.availableModes || typeof getApi() !== 'function') {
+      return;
+    }
+    var token = state.viewToken;
+    try {
+      var result = await invokeHook([], [{}], 'capabilities');
+      var modes = result && result.collaboration && result.collaboration.modes;
+      if (!isCurrentView(token) || !Array.isArray(modes)) {
+        return;
+      }
+      state.availableModes = modes.map(function(item) {
+        return item && typeof item === 'object' ? item.mode : item;
+      }).filter(Boolean);
+      renderModeSelect();
+    } catch (error) {
+      // Capability discovery is optional.
+    }
+  }
   function renderBody() {
     return [
       '<nav class="desktop-controls-tabs" role="tablist" aria-label="Desktop controls">',
@@ -598,6 +637,8 @@
       }
     });
     state.modal.addEventListener('submit', function(event) {
+      if (event.__desktopControlsHandled) return;
+      event.__desktopControlsHandled = true;
       var form = event.target;
       if (!form || !form.dataset) return;
       if (form.dataset.action === 'search') {
@@ -669,7 +710,7 @@
   function openSearchResult(index) {
     var region = query('#' + IDS.searchResults, state.modal);
     var button = region && query('[data-search-result-index="' + index + '"]', region);
-    var open = getHook(['openSearchResult', 'openDocument', 'openFile']);
+    var open = getHook(['openSearchResult', 'openDocument', 'openFile', 'openThread']);
     if (open && button && button.dataset.searchResultValue) {
       open(button.dataset.searchResultValue);
     }
@@ -692,7 +733,8 @@
           query: value,
           threadId: getThreadId(),
           activeTurnId: getActiveTurnId()
-        }]
+        }],
+        'search'
       );
       if (!isCurrentView(token)) return;
       var normalized = normalizeSearchResults(result);
@@ -723,7 +765,8 @@
     try {
       var result = await invokeHook(
         ['getContext', 'getThreadContext', 'readContext'],
-        [{ threadId: getThreadId(), activeTurnId: getActiveTurnId() }]
+        [{ threadId: getThreadId(), activeTurnId: getActiveTurnId() }],
+        'context'
       );
       if (isCurrentView(token)) renderContextValue(result);
     } catch (error) {
@@ -774,7 +817,8 @@
     try {
       var result = await invokeHook(
         ['listSubagents', 'getSubagents', 'listAgents'],
-        [{ threadId: getThreadId(), activeTurnId: getActiveTurnId() }]
+        [{ threadId: getThreadId(), activeTurnId: getActiveTurnId() }],
+        'subagents'
       );
       if (!isCurrentView(token)) return;
       var items = normalizeSubagents(result);
@@ -809,7 +853,8 @@
           threadId: getThreadId(),
           activeTurnId: getActiveTurnId(),
           message: message
-        }]
+        }],
+        'steer'
       );
       if (input) input.value = '';
       setFeedback('Subagent message sent.', 'success');
@@ -852,7 +897,7 @@
     var mode = getCollaborationMode();
     if (mode !== undefined && mode !== null && mode !== '') payload.collaborationMode = mode;
     try {
-      await invokeHook(['sendMessage', 'sendThreadMessage', 'postMessage'], [payload]);
+      await invokeHook(['sendThreadMessage'], [payload], 'send');
       if (input) input.value = '';
       setFeedback('Message sent.', 'success');
     } catch (error) {
@@ -888,7 +933,8 @@
       '[data-action="approve"]',
       '[data-action="deny"]',
       '[data-action="reject"]',
-      '[data-permission-approval]'
+      '[data-permission-approval]',
+      '#approval-actions'
     ].join(',');
     state.approvalButtons = queryAll(selectors, state.root || getDocument().body).map(function(button) {
       return {
@@ -964,7 +1010,8 @@
     try {
       var result = await invokeHook(
         ['resolvePermission', 'resolveRequest', 'respondToRequest', 'handleRequest'],
-        [payload]
+        [payload],
+        'resolve'
       );
       if (state.request && requestKey(state.request) === key) {
         clearRequest();
@@ -1056,6 +1103,7 @@
   };
 
   global.DesktopControls = apiSurface;
+  global.CodexDesktopControls = apiSurface;
   global.desktopControls = apiSurface;
 })(window);
 
