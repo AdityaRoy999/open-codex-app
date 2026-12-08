@@ -18,7 +18,7 @@
       "versions": [
         {
           "version": "1.0.4",
-          "date": "2026-12-08T20:51:15Z",
+          "date": "2026-12-08T21:27:22Z",
           "localizedDescription": "Fixed the clipped Actions menu and added smooth menu transitions, the Codex app icon, opt-in local completion notifications, queued approvals and question forms, per-chat effort settings, and refreshed Git changes. Notifications require an active connection; background push is not included.",
           "downloadURL": "https://github.com/AdityaRoy999/open-codex-app/releases/download/v1.0.4/CodexRemote.ipa",
           "size": 932479,
