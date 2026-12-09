@@ -45,7 +45,7 @@
       background: var(--bg); color: var(--text);
       font-family: var(--font-sans); font-size: 14.5px; line-height: 1.55;
       -webkit-font-smoothing: antialiased; -moz-osx-font-smoothing: grayscale;
-      overscroll-behavior: none;
+      overscroll-behavior: none; overflow: hidden;
     }
 
     ::-webkit-scrollbar { width: 5px; height: 5px; }
@@ -53,6 +53,7 @@
     ::-webkit-scrollbar-thumb { background: rgba(255, 255, 255, 0.14); border-radius: 999px; }
 
     .root-frame {
+      position: fixed; top: var(--viewport-top, 0px); inset-inline: 0;
       display: flex; width: 100%; height: var(--app-height); overflow: hidden; background: var(--bg);
     }
     .app-shell {
@@ -78,7 +79,7 @@
     .right-pane-resizer:hover, .right-pane-resizer.active { background: rgba(96, 165, 250, 0.45); }
     @media (max-width: 1023px) {
       .right-pane {
-        position: fixed; top: 0; right: 0; bottom: 0; z-index: 62;
+        position: fixed; top: var(--viewport-top, 0px); right: 0; bottom: auto; height: var(--app-height); z-index: 62;
         width: min(94vw, 480px); transform: translateX(102%); opacity: 1;
         transition: transform 0.2s cubic-bezier(0.16, 1, 0.3, 1);
       }
@@ -89,39 +90,24 @@
       display: flex; align-items: center; justify-content: space-between; gap: 8px;
       padding: calc(10px + env(safe-area-inset-top)) 12px 6px 12px; flex-shrink: 0;
     }
-    /* Segmented Pill Tabs with Clean White Active Sliding Pill (Original Codex Style) */
+    /* Static tab highlights keep the panel and labels in place. */
     .seg-tabs, .insp-tabs {
       position: relative; display: inline-flex; align-items: center; gap: 2px; padding: 3px;
       background: #141418; border: none; width: fit-content; align-self: flex-start;
       border-radius: 11px; max-width: 100%; overflow-x: auto; scrollbar-width: none;
     }
     .seg-tabs::-webkit-scrollbar, .insp-tabs::-webkit-scrollbar { display: none; }
-    .seg-slider {
-      position: absolute; top: 3px; bottom: 3px; left: 0; width: 0;
-      border-radius: 8px; pointer-events: none; z-index: 0;
-      background: #ffffff; border: none;
-      transition: transform 0.28s cubic-bezier(0.3, 1.25, 0.5, 1), width 0.28s cubic-bezier(0.3, 1.25, 0.5, 1), opacity 0.14s ease;
-    }
     .insp-tab {
       position: relative; z-index: 1;
       display: inline-flex; align-items: center; gap: 6px; padding: 6px 12px;
       background: transparent; border: none; border-radius: 8px;
-      color: var(--text-dim); font-family: inherit; font-size: 13px; font-weight: 500;
+      color: var(--text-dim); font-family: inherit; font-size: 13px; font-weight: 600;
       cursor: pointer; white-space: nowrap; flex-shrink: 0;
-      transition: color 0.18s ease;
+      transition: color 0.12s ease, background-color 0.12s ease;
     }
     .insp-tab:hover { color: var(--text); }
-    .insp-tab.active, .insp-tab.active:hover { color: #111114; font-weight: 600; }
-    @keyframes tabSlideFromRight {
-      from { opacity: 0; transform: translateX(16px); }
-      to { opacity: 1; transform: translateX(0); }
-    }
-    @keyframes tabSlideFromLeft {
-      from { opacity: 0; transform: translateX(-16px); }
-      to { opacity: 1; transform: translateX(0); }
-    }
-    .tab-anim-right { animation: tabSlideFromRight 0.22s cubic-bezier(0.22, 1, 0.36, 1); }
-    .tab-anim-left { animation: tabSlideFromLeft 0.22s cubic-bezier(0.22, 1, 0.36, 1); }
+    .insp-tab.active, .insp-tab.active:hover { color: #111114; background: #fff; }
+    .insp-tab:focus-visible { outline: 2px solid var(--blue); outline-offset: -2px; }
     .insp-toolbar {
       display: flex; align-items: center; justify-content: space-between; gap: 8px;
       padding: 8px 12px; flex-shrink: 0; flex-wrap: wrap; position: relative;
@@ -163,21 +149,14 @@
     }
     .cx-dd-portal.above {
       transform-origin: bottom center;
-      animation: ddPopAbove 0.2s cubic-bezier(0.22, 1, 0.36, 1);
+      animation: panelFadeIn 0.12s ease-out;
     }
     .cx-dd-portal.below {
       transform-origin: top center;
-      animation: ddPopBelow 0.2s cubic-bezier(0.22, 1, 0.36, 1);
+      animation: panelFadeIn 0.12s ease-out;
     }
     .cx-dd-portal.show { display: flex; }
-    @keyframes ddPopAbove {
-      from { opacity: 0; transform: translateY(8px) scale(0.96); }
-      to { opacity: 1; transform: translateY(0) scale(1); }
-    }
-    @keyframes ddPopBelow {
-      from { opacity: 0; transform: translateY(-8px) scale(0.96); }
-      to { opacity: 1; transform: translateY(0) scale(1); }
-    }
+    @keyframes panelFadeIn { from { opacity: 0; } to { opacity: 1; } }
     .cx-dd-item {
       display: flex; align-items: center; justify-content: space-between; gap: 10px;
       padding: 8px 11px; border-radius: 10px; background: transparent; border: none;
@@ -375,7 +354,7 @@
       min-height: 0; overflow: hidden; background: transparent;
     }
     .chat-scroll {
-      flex: 1 1 auto; min-height: 0; height: 100%; overflow-y: auto; padding: 16px 16px 24px 16px;
+      flex: 1 1 auto; min-height: 0; height: 100%; overflow-y: auto; padding: 16px 16px calc(24px + var(--composer-overlay-height, 144px)) 16px;
       display: flex; flex-direction: column; gap: 14px; position: relative; background: transparent;
     }
     .chat-scroll > *, .chat-part > * { flex: 0 0 auto; }
@@ -589,7 +568,7 @@
     .diff-line-hunk { color: #93c5fd; }
 
     .scroll-down-btn {
-      position: sticky; bottom: 6px; align-self: center; z-index: 10;
+      position: sticky; bottom: calc(6px + var(--composer-overlay-height, 144px)); align-self: center; z-index: 10;
       display: none; border-radius: 999px; width: 32px; height: 32px; padding: 0;
       background: var(--pill); border: 1px solid var(--border-strong); color: var(--text);
       cursor: pointer;
@@ -618,13 +597,21 @@
     .btn-pill.danger { background: rgba(239, 68, 68, 0.18); color: #fca5a5; }
 
     /* Composer Pill */
+    .composer-overlay {
+      position: absolute; bottom: 0; left: 0; right: 0; z-index: 50;
+      display: flex; flex-direction: column; align-items: center;
+      background: transparent; pointer-events: none;
+    }
+    .composer-overlay .approval-banner,
+    .composer-dock .codex-pill { pointer-events: auto; }
+    .composer-overlay .approval-banner { width: calc(100% - 32px); max-width: 888px; margin: 0 0 10px; }
     .composer-dock {
       padding: 4px 12px calc(12px + env(safe-area-inset-bottom)) 12px;
       background: transparent; flex-shrink: 0; position: relative; z-index: 50;
     }
     .codex-pill {
       background: var(--pill); border: none;
-      border-radius: 28px; padding: 12px 12px 9px 14px;
+      border-radius: 20px; padding: 12px 12px 9px 14px;
       display: flex; flex-direction: column; gap: 10px;
     }
     .attach-row {
@@ -831,7 +818,7 @@
     }
     .backdrop.show { display: block; }
     .sheet {
-      position: fixed; top: 0; left: 0; bottom: 0; width: min(88vw, 340px);
+      position: fixed; top: var(--viewport-top, 0px); left: 0; bottom: auto; height: var(--app-height); width: min(88vw, 340px);
       background: #161619; border-right: 1px solid var(--border); z-index: 60;
       transform: translateX(-102%); transition: transform 0.2s cubic-bezier(0.16, 1, 0.3, 1);
       display: flex; flex-direction: column; padding-top: env(safe-area-inset-top);
@@ -839,6 +826,9 @@
     .sheet.open { transform: translateX(0); }
     .sheet-hdr { padding: 14px; border-bottom: 1px solid var(--border); display: flex; flex-direction: column; gap: 10px; position: relative; }
     .sheet-top { display: flex; align-items: center; justify-content: space-between; }
+    .sheet-header-actions { display: flex; align-items: center; gap: 8px; }
+    .sheet-top .icon-btn { width: 44px; height: 44px; min-width: 44px; padding: 0; background: transparent; }
+    .sheet-top .icon-btn svg { width: 22px; height: 22px; }
     .sidebar-org-menu {
       position: fixed; top: 54px; left: 16px; z-index: 310;
       display: none; flex-direction: row; align-items: flex-start; gap: 6px;
@@ -847,7 +837,7 @@
     .org-col {
       background: #1e1e25; border: 1px solid rgba(255,255,255,0.09); border-radius: 14px;
       padding: 5px; display: flex; flex-direction: column; gap: 2px; min-width: 175px;
-      animation: ddPopBelow 0.18s cubic-bezier(0.22, 1, 0.36, 1);
+      animation: panelFadeIn 0.12s ease-out;
     }
     .org-col.sub { min-width: 155px; }
     .input-wrap { position: relative; display: flex; align-items: center; }
@@ -913,22 +903,27 @@
     .show-more-btn:hover { color: var(--text); background: rgba(255, 255, 255, 0.04); }
 
     .dialog-backdrop {
-      position: fixed; inset: 0; background: rgba(0, 0, 0, 0.72);
-      z-index: 70; display: none; align-items: center; justify-content: center; padding: 16px;
+      position: fixed; inset: var(--viewport-top, 0px) 0 auto; height: var(--app-height); background: rgba(0, 0, 0, 0.72);
+      z-index: 70; display: none; align-items: center; justify-content: center;
+      padding: max(16px, var(--safe-top)) max(16px, var(--safe-right)) max(16px, var(--safe-bottom)) max(16px, var(--safe-left));
       opacity: 0; transition: opacity 0.18s ease;
     }
     .dialog-backdrop.show { display: flex; opacity: 1; }
     .dialog-card {
       width: 100%; max-width: 440px; background: #1b1b21; border: none;
       border-radius: 18px; padding: 16px 18px; display: flex; flex-direction: column; gap: 10px;
-      max-height: 90dvh; overflow-y: auto; scrollbar-width: none;
-      animation: dialogIn 0.2s cubic-bezier(0.22, 1, 0.36, 1);
+      min-width: 0; min-height: 0; max-height: 100%; overflow-y: auto; overscroll-behavior: contain; scrollbar-width: none;
+      animation: panelFadeIn 0.14s ease-out;
     }
     .dialog-card::-webkit-scrollbar { display: none; }
-    @keyframes dialogIn {
-      from { opacity: 0; transform: scale(0.96) translateY(6px); }
-      to { opacity: 1; transform: scale(1) translateY(0); }
-    }
+    .dialog-card > * { flex-shrink: 0; min-width: 0; }
+    #control-modal .dialog-card { max-width: 620px; height: min(600px, 100%); padding: 20px; gap: 16px; border-radius: 24px; overflow: hidden; }
+    #cc-tabs { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); width: 100%; gap: 4px; overflow: visible; }
+    #cc-tabs .insp-tab { justify-content: center; min-width: 0; min-height: 40px; padding: 8px; font-size: 12px; white-space: normal; }
+    #control-modal-body { flex: 1 1 0; min-height: 0; overflow-y: auto; overscroll-behavior: contain; display: flex; flex-direction: column; gap: 12px; scrollbar-gutter: stable; }
+    #control-modal-body > * { flex-shrink: 0; }
+    #control-modal-body > label { font-size: 13px; color: var(--text-dim); }
+    #control-modal-body .cx-dd-btn.full { height: 44px; }
     /* Single Clean Control Center Row (Original Codex Borderless Style) */
     .cc-row {
       background: #15151a; border: none; border-radius: 12px;
@@ -1001,7 +996,7 @@
       .mobile-actions-btn { display: inline-flex !important; }
       .mobile-actions-popover { width: min(280px, calc(100vw - 24px)); }
       .mobile-actions-popover .pop-item { min-height: 44px; align-items: center; }
-      .chat-scroll { padding: 12px 14px 20px; }
+      .chat-scroll { padding: 12px 14px calc(20px + var(--composer-overlay-height, 144px)); }
       .codex-pill textarea { font-size: 16px; }
       .attach-row { gap: 10px; padding: 4px 0; max-height: 210px; overflow-y: auto; }
       .att-image-remove::before { content: ''; position: absolute; inset: -8px; }
@@ -1010,15 +1005,23 @@
     @media (max-width: 767px) {
       html, body { font-size: 17px; }
       .topbar { min-height: 44px; padding: calc(4px + var(--safe-top)) calc(12px + var(--safe-right)) 4px calc(12px + var(--safe-left)); }
-      .chat-scroll { padding: 12px 16px calc(20px + var(--safe-bottom)); }
+      .chat-scroll { padding: 12px 16px calc(20px + var(--composer-overlay-height, 144px)); }
       .composer-dock { padding: 8px 16px calc(10px + var(--safe-bottom)); }
-      .codex-pill { min-height: 62px; padding: 14px; gap: 12px; border-radius: 44px; }
+      .codex-pill { min-height: 62px; padding: 14px; gap: 12px; border-radius: 20px; }
       .codex-pill textarea { min-height: 24px; font-size: 17px; line-height: 1.35; }
       .pill-ghost-btn, .codex-circle-btn, .icon-btn, .btn-pill { min-width: 44px; min-height: 44px; }
-      .dialog-card { max-width: 398px; max-height: calc(var(--app-height) - 32px); border-radius: 39px; }
+      .dialog-card { max-width: 398px; border-radius: 24px; padding: 16px; }
+      #control-modal .dialog-card { max-width: 398px; padding: 16px; }
+      #cc-tabs { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      #cc-tabs .insp-tab { font-size: 13px; min-height: 44px; }
       .pop-item, .cx-head, .cx-subhead { min-height: 44px; }
       .cx-row, .shell-card { border-radius: 20px; }
       .mobile-actions-popover { right: calc(12px + var(--safe-right)); max-height: calc(var(--app-height) - 24px); border-radius: 20px; }
+    }
+    @media (max-width: 767px), (pointer: coarse) {
+      input:not([type="checkbox"]):not([type="radio"]):not([type="range"]):not([type="color"]),
+      textarea, select { font-size: max(16px, 1rem) !important; min-height: 44px; }
+      .cx-dd-item { min-height: 44px; }
     }
     @media (prefers-reduced-motion: reduce) {
       *, *::before, *::after { animation-duration: 0.01ms !important; transition-duration: 0.01ms !important; }
@@ -1241,22 +1244,21 @@
 
   <!-- Codex Control Center Modal (Single Clean Card + White Active Pill Tabs) -->
   <div id="control-modal" class="dialog-backdrop" onclick="if(event.target===this) closeModal('control-modal')">
-    <div class="dialog-card" style="max-width:620px;">
+    <div class="dialog-card">
       <div class="dialog-hdr">
         <div style="display:flex;align-items:center;gap:8px;">
           <span data-solar="settings-linear"></span>
           <h3 class="dialog-title">Codex Control &amp; Sync</h3>
         </div>
-        <button class="icon-btn ghost" onclick="closeModal('control-modal')">✕</button>
+        <button type="button" class="icon-btn ghost" onclick="closeModal('control-modal')" aria-label="Close settings"><span data-solar="close-circle-linear" data-size="20" aria-hidden="true"></span></button>
       </div>
       <div class="insp-tabs seg-tabs" id="cc-tabs">
-        <div class="seg-slider" id="cc-tab-slider"></div>
         <button class="insp-tab active" id="ctab-btn-model" onclick="switchControlTab('model')">Model &amp; Config</button>
         <button class="insp-tab" id="ctab-btn-features" onclick="switchControlTab('features')">Features</button>
         <button class="insp-tab" id="ctab-btn-skills" onclick="switchControlTab('skills')">Skills &amp; Plugins</button>
         <button class="insp-tab" id="ctab-btn-mcp" onclick="switchControlTab('mcp')">MCP &amp; Archived</button>
       </div>
-      <div id="control-modal-body" style="max-height:58dvh;overflow-y:auto;display:flex;flex-direction:column;gap:8px;padding-top:2px;">Loading...</div>
+      <div id="control-modal-body">Loading...</div>
     </div>
   </div>
 
@@ -1295,15 +1297,14 @@
     <div class="sheet-hdr">
       <div class="sheet-top">
         <strong style="font-size:15px;">Threads</strong>
-        <div style="display:flex;gap:5px;align-items:center;">
-          <button class="icon-btn ghost" id="sidebar-org-btn" style="height:28px;min-width:28px;padding:0;" onclick="toggleSidebarOrgMenu(event)" title="Organize &amp; Sort sidebar">
+        <div class="sheet-header-actions">
+          <button class="icon-btn ghost" id="sidebar-org-btn" onclick="toggleSidebarOrgMenu(event)" title="Organize &amp; Sort sidebar" aria-label="Organize chats">
             <span data-solar="tuning-2-linear"></span>
           </button>
-          <button class="btn-pill primary" style="height:28px;font-size:12px;" onclick="openNewChat()">
-            <span data-solar="add-circle-linear" data-size="14"></span>
-            <span>New chat</span>
+          <button type="button" class="icon-btn ghost" id="new-chat-btn" onclick="openNewChat()" title="New chat" aria-label="New chat">
+            <span data-solar="add-circle-linear" data-size="22" aria-hidden="true"></span>
           </button>
-          <button class="icon-btn ghost" style="height:28px;min-width:28px;padding:0;" onclick="toggleDrawer(false)">✕</button>
+          <button type="button" class="icon-btn ghost" onclick="toggleDrawer(false)" title="Close chats" aria-label="Close chats"><span data-solar="close-circle-linear" data-size="22" aria-hidden="true"></span></button>
         </div>
       </div>
       <div class="input-wrap">
@@ -1376,10 +1377,10 @@
         <span data-solar="alt-arrow-down-linear" data-size="16"></span>
       </button>
     </main>
-    <div id="chat-blur-top" class="gradual-blur" data-gradual-blur="top" aria-hidden="true"></div>
     <div id="chat-blur-bottom" class="gradual-blur" data-gradual-blur="bottom" aria-hidden="true"></div>
     </div>
 
+    <div class="composer-overlay">
     <!-- Permission Alert -->
     <div id="approval-banner" class="approval-banner">
       <div class="approval-hdr">
@@ -1529,6 +1530,7 @@
         </div>
       </div>
     </div>
+    </div><!-- /.composer-overlay -->
   </div><!-- /.app-shell -->
 
   <!-- Right Side Inspector Drawer (Resizable Subagents & Changes — Exact Screenshots 1-9) -->
@@ -1536,7 +1538,6 @@
     <div id="right-pane-resizer" class="right-pane-resizer" title="Drag to resize"></div>
     <div class="insp-hdr">
       <div class="insp-tabs seg-tabs" id="insp-tabs">
-        <div class="seg-slider" id="insp-tab-slider"></div>
         <button class="insp-tab" id="rtab-subagents" onclick="selectedSubagentId=null; switchInspectorTab('subagents')">
           <span data-solar="users-group-rounded-linear"></span>
           <span>Subagents</span>
@@ -1572,6 +1573,7 @@
       if (!viewport || Math.abs((viewport.scale || 1) - 1) < 0.02) {
         const height = viewport?.height || window.innerHeight;
         if (height > 0) root.style.setProperty("--app-height", Math.round(height) + "px");
+        root.style.setProperty("--viewport-top", Math.max(0, Math.round(viewport?.offsetTop || 0)) + "px");
       }
     }
     let viewportFrame = 0;
@@ -1582,6 +1584,7 @@
     syncAppViewport();
     window.addEventListener("resize", queueViewportSync, { passive: true });
     window.visualViewport?.addEventListener("resize", queueViewportSync, { passive: true });
+    window.visualViewport?.addEventListener("scroll", queueViewportSync, { passive: true });
     window.addEventListener("orientationchange", queueViewportSync, { passive: true });
 
     let SOLAR_DATA = {};
@@ -1687,8 +1690,89 @@
       }
     }
 
-    function openModal(id) { document.getElementById(id).classList.add("show"); }
-    function closeModal(id) { document.getElementById(id).classList.remove("show"); closeCxDd(); }
+    const modalStack = [];
+    const modalState = new WeakMap();
+    function modalFocusables(modal) {
+      return Array.from(modal.querySelectorAll('button, [href], input, select, textarea, [tabindex]'))
+        .filter(el => {
+          if (el.disabled || el.tabIndex < 0 || el.closest('[hidden], [inert]') || getComputedStyle(el).visibility === "hidden") return false;
+          for (let node = el; node && node !== modal; node = node.parentElement) {
+            if (getComputedStyle(node).display === "none") return false;
+          }
+          return true;
+        });
+    }
+    function focusModal(modal) {
+      const target = modal.querySelector('.dialog-card, .lightbox-inner') || modal;
+      target.tabIndex = -1;
+      target.focus({ preventScroll: true });
+    }
+    function openModal(id) {
+      const modal = document.getElementById(id);
+      if (!modal) return;
+      // This module owns its own focus trap and background isolation.
+      if (id === 'desktop-controls-modal') { closeCodexMenus(); closeCxDd(); modal.classList.add("show"); return; }
+      if (modal.classList.contains("show")) return;
+      closeCodexMenus();
+      closeCxDd();
+      const priorFocus = document.activeElement;
+      const siblings = Array.from(document.body.children).filter(el =>
+        el !== modal && !el.contains(modal) && !['SCRIPT', 'STYLE', 'LINK'].includes(el.tagName) && el.id !== 'cx-dd-portal');
+      modalState.set(modal, { priorFocus, inert: modal.getAttribute("inert"), siblings: siblings.map(el => [el, el.getAttribute("inert")]) });
+      modal.removeAttribute("inert");
+      modalStack.push(modal);
+      modal.setAttribute("role", "dialog");
+      modal.setAttribute("aria-modal", "true");
+      modal.setAttribute("aria-hidden", "false");
+      const title = modal.querySelector('.dialog-title, h2, h3');
+      if (title) { if (!title.id) title.id = id + "-title"; modal.setAttribute("aria-labelledby", title.id); }
+      siblings.forEach(el => el.setAttribute("inert", ""));
+      modal.classList.add("show");
+      focusModal(modal);
+    }
+    function closeModal(id) {
+      const modal = document.getElementById(id);
+      if (!modal) return;
+      if (id === 'desktop-controls-modal') { modal.classList.remove("show"); closeCxDd(); return; }
+      const index = modalStack.indexOf(modal);
+      // Nested dialogs close first so their background isolation is restored in order.
+      if (index >= 0) while (modalStack.length > index + 1) closeModal(modalStack.at(-1).id);
+      modal.classList.remove("show");
+      modal.setAttribute("aria-hidden", "true");
+      if (index >= 0) modalStack.splice(index, 1);
+      closeCxDd();
+      const state = modalState.get(modal);
+      if (state) {
+        state.siblings.forEach(([el, inert]) => inert === null ? el.removeAttribute("inert") : el.setAttribute("inert", inert));
+        if (state.inert !== null) modal.setAttribute("inert", state.inert);
+        modalState.delete(modal);
+        const prior = state.priorFocus?.closest('.sheet:not(.open)')
+          ? document.querySelector('.topbar button[aria-label="Threads"]') : state.priorFocus;
+        const editable = prior?.matches('input, textarea, select, [contenteditable="true"]');
+        if (prior?.isConnected && !prior.closest('[inert]') && (!editable || !window.matchMedia('(pointer: coarse)').matches)) prior.focus({ preventScroll: true });
+      }
+    }
+    document.addEventListener("keydown", event => {
+      const modal = modalStack.at(-1);
+      if (!modal || !modal.classList.contains("show") || modal.hasAttribute("inert")) return;
+      if (event.key === "Escape") {
+        event.preventDefault();
+        if (activePortalDdId) { closeCxDd(); return; }
+        if (modal.id !== 'auth-modal') closeModal(modal.id);
+      } else if (event.key === "Tab") {
+        const items = modalFocusables(modal);
+        const first = items[0], last = items.at(-1);
+        if (!first) { event.preventDefault(); focusModal(modal); return; }
+        const inside = items.includes(document.activeElement);
+        if (event.shiftKey && (!inside || document.activeElement === first)) { event.preventDefault(); last.focus({ preventScroll: true }); }
+        else if (!event.shiftKey && (!inside || document.activeElement === last)) { event.preventDefault(); first.focus({ preventScroll: true }); }
+      }
+    });
+    document.addEventListener("focusin", event => {
+      const modal = modalStack.at(-1);
+      if (!modal || !modal.classList.contains("show") || modal.hasAttribute("inert")) return;
+      if (!modal.contains(event.target) && !event.target.closest?.('#cx-dd-portal')) focusModal(modal);
+    });
 
     let slashOpen = false;
     let slashIdx = 0;
@@ -2299,7 +2383,7 @@
       const inp = document.getElementById("msg-input");
       inp.value = (inp.value ? inp.value + " " : "") + `Use ${name}: `;
       onComposerInput(inp);
-      inp.focus();
+      inp.focus({ preventScroll: true });
       closeCodexMenus();
     }
 
@@ -2646,7 +2730,7 @@
           <button type="button" class="mini-ico-btn" onclick="editingProjectRoots.splice(${idx}, 1); renderProjectEditRoots();" title="Remove folder">✕</button>
         </div>`;
       }).join("");
-      box.innerHTML = rows + `<div class="proj-edit-row clickable" onclick="document.getElementById('ep-add-root-row').style.display='flex'; document.getElementById('ep-new-root-input').focus();">
+      box.innerHTML = rows + `<div class="proj-edit-row clickable" onclick="document.getElementById('ep-add-root-row').style.display='flex'; document.getElementById('ep-new-root-input').focus({ preventScroll: true });">
         <span style="display:inline-flex;align-items:center;gap:10px;">
           ${solarSvg("add-folder-linear", 15)}
           <span>Add folder</span>
@@ -4105,7 +4189,7 @@
       if (!currentThreadId) return;
       document.getElementById("rename-input").value = currentThread?.name || "";
       openModal("rename-modal");
-      setTimeout(() => document.getElementById("rename-input").focus(), 40);
+      if (!window.matchMedia('(pointer: coarse)').matches) document.getElementById("rename-input").focus({ preventScroll: true });
     }
 
     async function submitRenameThread() {
@@ -4568,24 +4652,14 @@
       document.getElementById("right-pane").classList.toggle("open", rightPaneOpen);
       if (rightPaneOpen) {
         renderRightPane();
-        requestAnimationFrame(() => updateSegSlider("insp-tabs", "insp-tab-slider"));
       }
     }
 
-    let prevInspTab = "changes";
     function switchInspectorTab(tab) {
-      const order = ["subagents", "changes"];
-      const dirClass = order.indexOf(tab) >= order.indexOf(prevInspTab) ? "tab-anim-right" : "tab-anim-left";
-      prevInspTab = inspTab = tab;
+      if (!["subagents", "changes"].includes(tab)) return;
+      inspTab = tab;
       document.getElementById("rtab-subagents").classList.toggle("active", tab === "subagents");
       document.getElementById("rtab-changes").classList.toggle("active", tab === "changes");
-      updateSegSlider("insp-tabs", "insp-tab-slider");
-      const body = document.getElementById("insp-body");
-      if (body) {
-        body.classList.remove("tab-anim-right", "tab-anim-left");
-        void body.offsetWidth;
-        body.classList.add(dirClass);
-      }
       renderRightPane();
     }
 
@@ -4682,18 +4756,7 @@
       return rem ? `${m}m ${rem}s` : `${m}m`;
     }
 
-    // ---- Sliding Segmented Pill + Floating Portal Dropdowns Above Card (Image 1, 3 & 4) ----
-    function updateSegSlider(tabsId, sliderId) {
-      const tabs = document.getElementById(tabsId);
-      const slider = document.getElementById(sliderId);
-      if (!tabs || !slider) return;
-      const active = tabs.querySelector(".insp-tab.active");
-      if (!active) { slider.style.opacity = "0"; return; }
-      slider.style.opacity = "1";
-      slider.style.width = active.offsetWidth + "px";
-      slider.style.transform = `translateX(${active.offsetLeft}px)`;
-    }
-
+    // ---- Floating portal dropdowns ----
     const ddCallbacks = {};
     const ddOptionsMap = {};
     const ddSelectedMap = {};
@@ -4734,26 +4797,24 @@
       </button>`).join("");
 
       const rect = btn.getBoundingClientRect();
-      const spaceAbove = rect.top - 12;
-      const spaceBelow = window.innerHeight - rect.bottom - 12;
-      const estH = Math.min(280, Math.max(48, opts.length * 36 + 14));
-      // Open cleanly ABOVE the trigger card whenever space >= 110px (falls back below only when pinned to top viewport edge)
-      const openAbove = spaceAbove >= 110 || spaceAbove >= spaceBelow;
-
-      portal.style.left = Math.max(12, Math.min(rect.left, window.innerWidth - Math.max(rect.width, 210) - 12)) + "px";
-      portal.style.minWidth = Math.max(195, rect.width) + "px";
-      portal.style.width = rect.width >= 210 ? rect.width + "px" : "max-content";
-      if (openAbove) {
-        portal.style.top = "auto";
-        portal.style.bottom = (window.innerHeight - rect.top + 8) + "px";
-        portal.style.maxHeight = Math.min(280, Math.max(110, spaceAbove)) + "px";
-        portal.classList.add("above");
-      } else {
-        portal.style.bottom = "auto";
-        portal.style.top = (rect.bottom + 8) + "px";
-        portal.style.maxHeight = Math.min(280, Math.max(110, spaceBelow)) + "px";
-        portal.classList.add("below");
-      }
+      const viewport = window.visualViewport;
+      const left = (viewport?.offsetLeft || 0) + 12;
+      const top = (viewport?.offsetTop || 0) + 12;
+      const right = left + (viewport?.width || window.innerWidth) - 24;
+      const bottom = top + (viewport?.height || window.innerHeight) - 24;
+      const spaceAbove = Math.max(0, rect.top - top - 8);
+      const spaceBelow = Math.max(0, bottom - rect.bottom - 8);
+      const estH = Math.min(280, Math.max(48, opts.length * 44 + 12));
+      const openAbove = spaceAbove >= estH || (spaceBelow < estH && spaceAbove >= spaceBelow);
+      const height = Math.min(estH, openAbove ? spaceAbove : spaceBelow);
+      const width = Math.min(Math.max(210, rect.width), Math.max(0, right - left));
+      portal.style.left = Math.max(left, Math.min(rect.left, right - width)) + "px";
+      portal.style.minWidth = "0";
+      portal.style.width = width + "px";
+      portal.style.bottom = "auto";
+      portal.style.top = Math.max(top, Math.min(openAbove ? rect.top - height - 8 : rect.bottom + 8, bottom - height)) + "px";
+      portal.style.maxHeight = height + "px";
+      portal.classList.add(openAbove ? "above" : "below");
       portal.classList.add("show");
       btn.classList.add("open");
       activePortalDdId = ddId;
@@ -4776,8 +4837,6 @@
     window.addEventListener("resize", () => {
       closeCxDd();
       if (document.getElementById("mobile-actions-popover").classList.contains("show")) positionHeaderMenu();
-      updateSegSlider("insp-tabs", "insp-tab-slider");
-      updateSegSlider("cc-tabs", "cc-tab-slider");
     });
 
     // ---- Resizable Right Pane ----
@@ -5217,7 +5276,6 @@
 
     async function openControlCenter() {
       openModal("control-modal");
-      requestAnimationFrame(() => updateSegSlider("cc-tabs", "cc-tab-slider"));
       document.getElementById("control-modal-body").textContent = "Syncing live settings with Codex...";
       try {
         controlData = await api("/api/settings");
@@ -5227,19 +5285,14 @@
 
     function switchControlTab(tab) {
       const order = ["model", "features", "skills", "mcp"];
-      const dirClass = order.indexOf(tab) >= order.indexOf(controlTab) ? "tab-anim-right" : "tab-anim-left";
+      if (!order.includes(tab)) return;
       controlTab = tab;
       closeCxDd();
       order.forEach(t => {
         document.getElementById("ctab-btn-" + t).classList.toggle("active", t === tab);
       });
-      updateSegSlider("cc-tabs", "cc-tab-slider");
       const box = document.getElementById("control-modal-body");
-      if (box) {
-        box.classList.remove("tab-anim-right", "tab-anim-left");
-        void box.offsetWidth;
-        box.classList.add(dirClass);
-      }
+      if (box) box.scrollTop = 0;
       renderControlTab();
     }
 
@@ -5296,6 +5349,16 @@
 
     function renderControlTab() {
       const box = document.getElementById("control-modal-body");
+      const activeId = box.contains(document.activeElement) ? document.activeElement.id : null;
+      const scrollTop = box.scrollTop;
+      renderControlTabContent();
+      box.scrollTop = scrollTop;
+      const restore = activeId && document.getElementById(activeId);
+      if (restore && document.getElementById("control-modal").classList.contains("show") && !restore.closest('[inert]')) restore.focus({ preventScroll: true });
+    }
+
+    function renderControlTabContent() {
+      const box = document.getElementById("control-modal-body");
       if (!controlData) return;
       const cfg = controlData.config || {};
       if (controlTab === "model") {
@@ -5307,13 +5370,13 @@
         if (!provs.some(p => p.id === cfg.model_provider) && cfg.model_provider) provOpts.unshift({ value: cfg.model_provider, label: cfg.model_provider });
         const wsOpts = [{ value: "live", label: "Live" }, { value: "cached", label: "Cached" }, { value: "disabled", label: "Disabled" }];
         box.innerHTML = `
-          <label style="font-size:12px;color:var(--text-dim);">Default Model</label>
+          <label for="ddbtn-cc_model">Default Model</label>
           ${renderCustomDropdown("cc_model", modOpts, cfg.model || selectedModel, "onCcModelChange", true)}
-          <label style="font-size:12px;color:var(--text-dim);">Default Reasoning Effort</label>
+          <label for="ddbtn-cc_effort">Default Reasoning Effort</label>
           ${renderCustomDropdown("cc_effort", effOpts, cfg.model_reasoning_effort || selectedEffort, "onCcEffortChange", true)}
-          <label style="font-size:12px;color:var(--text-dim);">Model Provider</label>
+          <label for="ddbtn-cc_prov">Model Provider</label>
           ${renderCustomDropdown("cc_prov", provOpts, cfg.model_provider || "xingchi", "onCcProviderChange", true)}
-          <label style="font-size:12px;color:var(--text-dim);">Web Search Mode</label>
+          <label for="ddbtn-cc_ws">Web Search Mode</label>
           ${renderCustomDropdown("cc_ws", wsOpts, wsVal, "onCcWebSearchChange", true)}`;
       } else if (controlTab === "features") {
         const feats = (controlData.features || []).filter(f => f.displayName || f.stage !== "removed");
@@ -5355,6 +5418,29 @@
             <button class="btn-pill sec" style="height:26px;font-size:11.5px;" onclick="unarchiveAndOpenThread('${esc(a.id)}')">Restore</button>
           </div>`).join("") || `<div style="color:var(--text-dim);font-size:12px;padding:6px;">No archived chats</div>`}`;
       }
+    }
+
+    // Keep the final message reachable while the transparent composer floats over the feed.
+    function syncComposerInset() {
+      const overlay = document.querySelector(".composer-overlay");
+      const scroller = document.getElementById("chat-scroll");
+      if (!overlay || !scroller) return;
+      const height = Math.ceil(overlay.getBoundingClientRect().height);
+      if (!(height > 0)) return;
+      const shell = overlay.closest(".app-shell");
+      const value = height + "px";
+      if (shell.style.getPropertyValue("--composer-overlay-height") === value) return;
+      const followBottom = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 48;
+      shell.style.setProperty("--composer-overlay-height", value);
+      if (followBottom) scroller.scrollTop = scroller.scrollHeight;
+    }
+    syncComposerInset();
+    if (typeof ResizeObserver !== "undefined") {
+      const composerObserver = new ResizeObserver(syncComposerInset);
+      composerObserver.observe(document.querySelector(".composer-overlay"));
+    } else {
+      window.addEventListener("resize", syncComposerInset, { passive: true });
+      document.getElementById("msg-input").addEventListener("input", syncComposerInset);
     }
 
     // Periodic bidirectional sync with Codex Desktop when idle

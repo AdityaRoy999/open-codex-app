@@ -10,7 +10,7 @@
   --cim-text: #f5f5f5;
   --cim-muted: #b4b4bd;
   position: fixed;
-  inset: 0;
+  inset: var(--viewport-top, 0px) 0 auto;
   height: var(--app-height, 100dvh);
   z-index: 10000;
   display: grid;

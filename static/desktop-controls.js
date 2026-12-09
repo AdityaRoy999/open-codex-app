@@ -20,6 +20,7 @@
     activeTab: 'chat',
     viewToken: 0,
     priorFocus: null,
+    priorInert: null,
     inerted: [],
     request: null,
     resolvingRequests: new Set(),
@@ -300,6 +301,7 @@
   function focusableElements(modal) {
     return queryAll('button, [href], input, select, textarea, [tabindex]', modal).filter(function(element) {
       return !element.hidden &&
+        !element.closest('[hidden], [inert]') &&
         !element.disabled &&
         element.getAttribute('aria-hidden') !== 'true' &&
         toText(element.getAttribute('tabindex')) !== '-1';
@@ -311,7 +313,7 @@
     var elements = focusableElements(state.modal);
     if (!elements.length) {
       event.preventDefault();
-      state.modal.focus();
+      state.modal.focus({ preventScroll: true });
       return;
     }
     var documentObject = getDocument();
@@ -319,10 +321,10 @@
     var last = elements[elements.length - 1];
     if (event.shiftKey && documentObject.activeElement === first) {
       event.preventDefault();
-      last.focus();
+      last.focus({ preventScroll: true });
     } else if (!event.shiftKey && documentObject.activeElement === last) {
       event.preventDefault();
-      first.focus();
+      first.focus({ preventScroll: true });
     }
   }
 
@@ -335,9 +337,11 @@
       state.inerted.push({
         element: sibling,
         ariaHidden: sibling.getAttribute('aria-hidden'),
+        inertAttribute: sibling.getAttribute('inert'),
         hadInert: 'inert' in sibling ? Boolean(sibling.inert) : null
       });
       sibling.setAttribute('aria-hidden', 'true');
+      sibling.setAttribute('inert', '');
       if ('inert' in sibling) sibling.inert = true;
     });
   }
@@ -352,6 +356,8 @@
       if ('inert' in item.element && item.hadInert !== null) {
         item.element.inert = item.hadInert;
       }
+      if (item.inertAttribute === null) item.element.removeAttribute('inert');
+      else item.element.setAttribute('inert', item.inertAttribute);
     });
     state.inerted = [];
   }
@@ -421,8 +427,12 @@
     state.modal.hidden = true;
     state.modal.setAttribute('aria-hidden', 'true');
     clearModalIsolation();
+    if (state.priorInert !== null) state.modal.setAttribute('inert', state.priorInert);
+    state.priorInert = null;
     if (state.priorFocus && typeof state.priorFocus.focus === 'function') {
-      state.priorFocus.focus();
+      var editable = state.priorFocus.matches('input, textarea, select, [contenteditable="true"]');
+      var coarsePointer = global.matchMedia && global.matchMedia('(pointer: coarse)').matches;
+      if (!editable || !coarsePointer) state.priorFocus.focus({ preventScroll: true });
     }
     state.priorFocus = null;
   }
@@ -439,6 +449,8 @@
     }
     if (!isModalOpen()) {
       state.priorFocus = documentObject.activeElement;
+      state.priorInert = state.modal.getAttribute('inert');
+      state.modal.removeAttribute('inert');
       setModalIsolation(state.modal);
     }
     state.viewToken += 1;
@@ -466,8 +478,8 @@
     hostOpenModal(state.modal, settings);
     loadCapabilities();
     var first = focusableElements(state.modal)[0];
-    if (first) first.focus();
-    else state.modal.focus();
+    if (first) first.focus({ preventScroll: true });
+    else state.modal.focus({ preventScroll: true });
     return state.modal;
   }
 
@@ -721,7 +733,7 @@
     var value = toText(input && input.value).trim();
     if (!value) {
       setFeedback('Enter a search term.', 'error');
-      if (input) input.focus();
+      if (input) input.focus({ preventScroll: true });
       return;
     }
     var token = state.viewToken;
@@ -1069,7 +1081,8 @@
     if (state.initialized) return apiSurface;
     state.initialized = true;
     documentObject.addEventListener('keydown', function(event) {
-      if (!isModalOpen()) return;
+      if (event.defaultPrevented) return;
+      if (!isModalOpen() || state.modal.hasAttribute('inert')) return;
       if (event.key === 'Escape') {
         event.preventDefault();
         closeControlsModal();

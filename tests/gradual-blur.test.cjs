@@ -9,13 +9,12 @@ const source = fs.readFileSync(path.join(__dirname, '../static/gradual-blur.js')
 const css = fs.readFileSync(path.join(__dirname, '../static/gradual-blur.css'), 'utf8');
 const html = fs.readFileSync(path.join(__dirname, '../static/index.html'), 'utf8');
 
-test('chat has transparent viewport, larger composer radius, and both edge blur bands', () => {
+test('chat has a transparent viewport, rounded rectangular composer, and only a bottom blur band', () => {
   assert.match(html, /\.chat-viewport\s*\{[^}]*background:\s*transparent/s);
   assert.match(html, /\.chat-scroll\s*\{[^}]*background:\s*transparent/s);
   assert.match(html, /\.composer-dock\s*\{[^}]*background:\s*transparent/s);
-  assert.match(html, /\.codex-pill\s*\{[^}]*border-radius:\s*28px/s);
-  assert.match(html, /\.codex-pill\s*\{[^}]*border-radius:\s*44px/s);
-  assert.match(html, /id="chat-blur-top" class="gradual-blur" data-gradual-blur="top"/);
+  assert.match(html, /\.codex-pill\s*\{[^}]*border-radius:\s*20px/s);
+  assert.doesNotMatch(html, /data-gradual-blur="top"/);
   assert.match(html, /id="chat-blur-bottom" class="gradual-blur" data-gradual-blur="bottom"/);
   assert.match(html, /static\/gradual-blur\.css/);
   assert.match(html, /static\/gradual-blur\.js/);

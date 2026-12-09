@@ -115,12 +115,13 @@
     GradualBlur({
       root,
       position: root.dataset.gradualBlur,
-      height: "6rem",
-      strength: 2,
-      layers: 8,
-      curve: "linear",
+      height: "40px",
+      strength: 0.25,
+      layers: 3,
+      curve: "ease-in-out",
       exponential: true,
-      tint: "rgba(18, 18, 21, 0.16)",
+      tint: "transparent",
+      duration: 0.2,
       autoHide: true,
       container: document.getElementById("chat-scroll")
     });
