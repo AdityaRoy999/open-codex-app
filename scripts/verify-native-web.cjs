@@ -7,6 +7,13 @@ const assert = require('node:assert/strict');
   const context = await browser.newContext({viewport:{width:430,height:932},deviceScaleFactor:3,isMobile:true,hasTouch:true});
   const page = await context.newPage();
   const errors=[];page.on('pageerror',e=>errors.push(e.message));
+  let releaseModels;
+  const modelsGate=new Promise(resolve=>{releaseModels=resolve;});
+  let delayModels=true;
+  await page.route('**/api/models',async route=>{
+    if(delayModels){delayModels=false;await modelsGate;}
+    await route.continue();
+  });
   try {
   await page.goto('http://127.0.0.1:8790/');
   await page.getByText('Connect to the Codex host running on your computer.').waitFor();
@@ -18,6 +25,13 @@ const assert = require('node:assert/strict');
   await page.screenshot({path:'.local/native-chats.png',fullPage:false});
   await page.getByRole('button',{name:'Settings',exact:true}).click();
   await page.getByText('Model & config',{exact:true}).waitFor({timeout:30000});
+  // Pairing exposes saved chats before model hydration finishes. Finishing that
+  // request must not navigate away from the screen the user has just opened.
+  const hydrated=page.waitForResponse(response=>response.url().endsWith('/api/models'));
+  releaseModels();
+  await hydrated;
+  await page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))));
+  assert.equal(new URL(page.url()).pathname,'/settings','Pairing completion replaced the user navigation');
   await page.screenshot({path:'.local/native-settings.png'});
   await page.goBack();
   await page.getByRole('button',{name:'Organize chats',exact:true}).click();
