@@ -17,6 +17,7 @@ import time
 import urllib.parse
 import urllib.request
 import uuid
+import copy
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Set
@@ -26,11 +27,10 @@ import qrcode
 from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, Response
-from fastapi.staticfiles import StaticFiles
 from starlette.middleware.gzip import GZipMiddleware
+from sync_store import DeliveryStore, DeliveryConflict, attach_deliveries, merge_turns
 
 APP_DIR = Path(__file__).resolve().parent
-STATIC_DIR = APP_DIR / "static"
 CONFIG_STATE_FILE = APP_DIR / ".remote_state.json"
 CODEX_HOME = Path.home() / ".codex"
 PROXY_SCRIPT = CODEX_HOME / "codex_strip_proxy.py"
@@ -42,6 +42,31 @@ _LAN_IP_CACHE: Dict[str, Any] = {"val": "127.0.0.1", "ts": 0.0}
 _PROXY_CACHE: Dict[str, Any] = {"val": {"online": False, "config": None}, "ts": 0.0}
 _FAST_CACHE: Dict[str, Any] = {}
 _REFRESH_TASKS: Dict[str, asyncio.Task] = {}
+_SYNC_REVISIONS: Dict[str, int] = {}
+_SYNC_EPOCH = uuid.uuid4().hex
+
+
+def delivery_store():
+    return DeliveryStore(APP_DIR / ".remote_sync.sqlite")
+
+
+async def delivery_disk(func, *args):
+    # Cancellation must not leave SQLite running after the owning request shuts down.
+    task = asyncio.create_task(asyncio.to_thread(func, *args))
+    try:
+        return await asyncio.shield(task)
+    except asyncio.CancelledError:
+        await task
+        raise
+
+
+def invalidate_thread(thread_id: str):
+    _SYNC_REVISIONS[thread_id] = _SYNC_REVISIONS.get(thread_id, 0) + 1
+    _FAST_CACHE.pop(f"thread:{thread_id}", None)
+    for key in list(_FAST_CACHE):
+        if key.startswith('threads_base'):
+            _FAST_CACHE.pop(key, None)
+    return _SYNC_REVISIONS[thread_id]
 
 
 async def _singleflight(key: str, work):
@@ -505,7 +530,8 @@ class CodexAppServerBridge:
                         self.token_usage[tid] = {"tokenUsage": params["tokenUsage"], "turnId": params.get("turnId"),
                                                  "observedAt": time.time(), "source": "app-server"}
                     if tid:
-                        _FAST_CACHE.pop(f"thread:{tid}", None)
+                        invalidate_thread(tid)
+                        watcher.record_notification(msg['method'], params)
                     if msg["method"].startswith(("thread/", "turn/")):
                         _FAST_CACHE.pop("threads_base", None)
                     if self.on_notification:
@@ -669,6 +695,9 @@ class CodexAppServerBridge:
     async def broadcast(self, event: Dict[str, Any]):
         if self.primary is not self:
             return await self.primary.broadcast(event)
+        tid = event.get('threadId') or (event.get('params') or {}).get('threadId')
+        if tid:
+            event = {**event, 'syncRevision': _SYNC_REVISIONS.get(tid, 0), 'syncEpoch': _SYNC_EPOCH}
         if self.ws_clients:
             txt = json.dumps(event, ensure_ascii=False)
             for ws in list(self.ws_clients):
@@ -1225,6 +1254,54 @@ class RolloutWatcher:
         self.active_threads: Dict[str, str] = {}
         self.task: Optional[asyncio.Task] = None
         self._last_scan: float = 0.0
+        self.live_turns: Dict[str, List[Dict[str, Any]]] = {}
+        self.current_turn: Dict[str, str] = {}
+        self._read_locks: Dict[str, asyncio.Lock] = {}
+
+    async def read_records(self, thread_id: str, info: Dict[str, Any]) -> List[Dict[str, Any]]:
+        # The watcher loop and an HTTP snapshot can drain the same append-only file concurrently.
+        # Serialize offset changes per rollout so neither reader can skip records or regress offsets.
+        lock = self._read_locks.setdefault(thread_id, asyncio.Lock())
+        async with lock:
+            return await asyncio.to_thread(self._read_records, info)
+
+    def record_notification(self, method, params):
+        tid = params.get('threadId')
+        if not tid:
+            return
+        turn = params.get('turn') or {}
+        turn_id = turn.get('id') or params.get('turnId') or self.current_turn.get(tid)
+        if method == 'turn/started' and turn_id:
+            self.current_turn[tid] = turn_id
+        if not turn_id:
+            return
+        turns = self.live_turns.setdefault(tid, [])
+        if not any(t.get('id') == turn_id for t in turns):
+            turns.append({'id': turn_id, 'items': []})
+            del turns[:-8]
+        current = next(t for t in turns if t['id'] == turn_id)
+        if method in ('turn/started', 'turn/completed'):
+            current.update({k: copy.deepcopy(v) for k, v in turn.items() if k != 'items'})
+            current['status'] = turn.get('status') or ('inProgress' if method == 'turn/started' else 'completed')
+            for item in turn.get('items', []):
+                self.record_notification('item/completed', {'threadId': tid, 'turnId': turn_id, 'item': item})
+        item = params.get('item')
+        if method in ('item/started', 'item/completed') and isinstance(item, dict):
+            items = current['items']
+            prior = next((i for i in items if i.get('id') == item.get('id')), None)
+            if prior is None:
+                items.append(copy.deepcopy(item))
+            else:
+                prior.update(copy.deepcopy(item))
+        elif method.endswith('/delta') and params.get('itemId'):
+            items = current['items']
+            item_id = params['itemId']
+            field, kind = ('aggregatedOutput', 'commandExecution') if 'commandExecution' in method else ('text', 'agentMessage')
+            prior = next((i for i in items if i.get('id') == item_id), None)
+            if prior is None:
+                prior = {'id': item_id, 'type': kind, field: ''}
+                items.append(prior)
+            prior[field] = str(prior.get(field) or '') + str(params.get('delta') or '')
 
     def watch(self, thread_id: str, path: Optional[str], start_at_end: bool = True):
         if not path or not os.path.exists(path):
@@ -1305,10 +1382,11 @@ class RolloutWatcher:
                         continue
                     if size == info["offset"]:
                         continue
-                    _FAST_CACHE.pop(f"thread:{tid}", None)
-                    records = await asyncio.to_thread(self._read_records, info)
+                    invalidate_thread(tid)
+                    records = await self.read_records(tid, info)
                     for obj in records:
                         await self._process_record(tid, obj)
+                    await self.bridge.broadcast({'type': 'thread_changed', 'threadId': tid})
         except asyncio.CancelledError:
             pass
 
@@ -1339,6 +1417,12 @@ class RolloutWatcher:
 
     async def _process_record(self, tid: str, obj: Dict[str, Any]):
         otype = obj.get("type")
+        payload = obj.get('payload') or {}
+        if not isinstance(payload, dict):
+            return
+        if otype == 'turn_context' and payload.get('turn_id'):
+            self.current_turn[tid] = payload['turn_id']
+            return
         if otype == "event_msg":
             payload = obj.get("payload", {})
             if not isinstance(payload, dict):
@@ -1346,11 +1430,14 @@ class RolloutWatcher:
             pt = payload.get("type")
             if pt == "task_started":
                 self.active_threads[tid] = "Codex working..."
+                self.record_notification('turn/started', {'threadId': tid, 'turn': {'id': payload.get('turn_id'), 'status': 'inProgress'}})
             elif pt in ("task_complete", "turn_aborted"):
                 self.active_threads.pop(tid, None)
+                self.record_notification('turn/completed', {'threadId': tid, 'turn': {'id': payload.get('turn_id') or self.current_turn.get(tid), 'status': 'aborted' if pt == 'turn_aborted' else 'completed'}})
             elif pt == "item_completed":
                 raw_it = payload.get("item", {})
                 norm_it = normalize_rollout_item(raw_it)
+                self.record_notification('item/completed', {'threadId': tid, 'turnId': payload.get('turn_id'), 'item': norm_it})
                 it_type = norm_it.get("type")
                 if it_type == "commandExecution":
                     self.active_threads[tid] = "Finished command, continuing..."
@@ -1384,6 +1471,19 @@ class RolloutWatcher:
             if not isinstance(pl, dict):
                 return
             rt = pl.get("type")
+            if rt == 'message' and pl.get('role') in ('user', 'assistant'):
+                role = pl['role']
+                parts = [dict(part, type='text') if part.get('type') in ('input_text', 'output_text', 'text') else part for part in pl.get('content', []) if isinstance(part, dict)]
+                item = {'id': pl.get('id') or 'rollout-' + hashlib.sha256(json.dumps(pl, sort_keys=True).encode()).hexdigest()[:24], 'type': 'userMessage' if role == 'user' else 'agentMessage'}
+                if role == 'user':
+                    item['content'] = parts
+                else:
+                    item['text'] = '\n'.join(p.get('text', '') for p in parts)
+                turn_id = self.current_turn.get(tid)
+                self.record_notification('item/completed', {'threadId': tid, 'turnId': turn_id, 'item': item})
+                await self.bridge.broadcast({'type': 'rpc_notification', 'method': 'item/completed', 'params': {'threadId': tid, 'turnId': turn_id, 'item': item}})
+                await self.bridge.broadcast({'type': 'thread_changed', 'threadId': tid})
+                return
             label = None
             if rt == "custom_tool_call":
                 label = f"Calling {pl.get('name') or 'tool'}..."
@@ -1653,6 +1753,8 @@ async def api_status(request: Request):
         "localUrl": f"http://127.0.0.1:{port}",
         "pendingApprovals": list(bridge.pending_approvals.values()),
         "activeThreads": dict(watcher.active_threads),
+        "syncProtocol": 2, "syncEpoch": _SYNC_EPOCH,
+        "desktopDeliveryAvailable": bool(os.environ.get('CODEX_APP_TOOLS_PIPE_PATH') and os.environ.get('CODEX_THREAD_ID')),
     }
     if is_local:
         res["pin"] = AUTH_STATE["pin"]
@@ -2057,33 +2159,32 @@ def _store_upload(body: Dict[str, Any]) -> Dict[str, Any]:
 @app.get("/api/threads/{thread_id}")
 async def api_thread_read(thread_id: str, request: Request):
     require_auth(request)
-    return await _singleflight(f"thread:{thread_id}", lambda: _read_thread(thread_id))
+    revision = _SYNC_REVISIONS.get(thread_id, 0)
+    return await _singleflight(f"thread:{thread_id}:{revision}", lambda: _read_thread(thread_id))
 
 
 async def _read_thread(thread_id: str):
+    before_revision = _SYNC_REVISIONS.get(thread_id, 0)
     active_worker = worker_pool.get(thread_id)
-    if active_worker is not None:
-        res = await active_worker.request("thread/read", {"threadId": thread_id, "includeTurns": True})
-        thread = res.get("thread", {})
-        if thread.get("path"):
-            watcher.watch(thread_id, thread["path"])
-        return {"thread": thread}
-    ckey = f"thread:{thread_id}"
-    cached = _FAST_CACHE.get(ckey)
-    w_path = (watcher.watched_threads.get(thread_id) or {}).get("path")
-    before = _stat_sig(Path(w_path)) if w_path else None
-    if cached and before and cached.get("sig") == before and time.monotonic() - cached["ts"] < 2.0:
-        return cached["val"]
-    res = await bridge.request("thread/read", {"threadId": thread_id, "includeTurns": True})
+    reader = active_worker or bridge
+    res = await reader.request("thread/read", {"threadId": thread_id, "includeTurns": True})
     thread = res.get("thread", {})
-    rpath = thread.get("path") or w_path
-    if rpath:
-        watcher.watch(thread_id, rpath)
-        after = _stat_sig(Path(rpath))
-        # Never label a snapshot with a file revision written while the RPC ran.
-        if rpath == w_path and before == after:
-            _FAST_CACHE[ckey] = {"sig": after, "ts": time.monotonic(), "val": {"thread": thread}}
-    return {"thread": thread}
+    active = next((t.get('id') for t in reversed(thread.get('turns') or []) if t.get('status') == 'inProgress'), None)
+    if active:
+        watcher.current_turn[thread_id] = active
+    if thread.get("path"):
+        watcher.watch(thread_id, thread["path"])
+        info = watcher.watched_threads.get(thread_id)
+        if info:
+            records = await watcher.read_records(thread_id, info)
+            for record in records:
+                await watcher._process_record(thread_id, record)
+    thread = merge_turns(thread, watcher.live_turns.get(thread_id, []))
+    records = await delivery_disk(delivery_store().pending, thread_id)
+    thread, pending = attach_deliveries(thread, records)
+    reverted = await delivery_disk(delivery_store().reverted_ids, thread_id)
+    return {"thread": thread, "pendingMessages": pending, "revertedRequestIds": reverted,
+            "syncRevision": before_revision, "syncEpoch": _SYNC_EPOCH}
 
 
 @app.post("/api/threads/new")
@@ -2117,67 +2218,31 @@ async def _ensure_writable_thread(
     approval_policy: Optional[str] = None,
     model: Optional[str] = None,
 ) -> tuple[str, Optional[Dict[str, Any]]]:
-    """Ensure thread is loaded & writable in our isolated worker, or auto-fork if Desktop holds the lock."""
+    """Keep the exact chat identity; refuse conflicts instead of silently branching."""
     try:
         loaded = await worker.request("thread/loaded/list", {}, timeout=5.0)
         if thread_id in (loaded or {}).get("data", []):
             return thread_id, None
-    except Exception:
+    except RuntimeError:
         pass
-
-    resume_params: Dict[str, Any] = {"threadId": thread_id}
+    params: Dict[str, Any] = {"threadId": thread_id}
     if approval_policy:
-        resume_params["approvalPolicy"] = approval_policy
-        resume_params["sandbox"] = "danger-full-access" if approval_policy == "never" else "workspace-write"
+        params["approvalPolicy"] = approval_policy
+        params["sandbox"] = "danger-full-access" if approval_policy == "never" else "workspace-write"
     if model:
-        resume_params["model"] = model
+        params["model"] = model
     try:
-        resumed = await worker.request("thread/resume", resume_params, timeout=30.0)
-        thread_obj = resumed.get("thread", {})
-        if thread_obj.get("path"):
-            watcher.watch(thread_id, thread_obj["path"])
-        return thread_id, None
-    except RuntimeError as e:
-        err_l = str(e).lower()
-        if "no rollout found" in err_l:
-            start_params: Dict[str, Any] = {
-                "cwd": str(Path.home()),
-                "approvalPolicy": approval_policy or "never",
-                "sandbox": "danger-full-access" if (approval_policy or "never") == "never" else "workspace-write",
-                "sessionStartSource": "startup",
-            }
-            if model:
-                start_params["model"] = model
-            started = await worker.request("thread/start", start_params, timeout=30.0)
-            new_thread = started.get("thread", {})
-            active_tid = new_thread.get("id") or thread_id
-            if new_thread.get("path"):
-                watcher.watch(active_tid, new_thread["path"])
-            await bridge.broadcast({
-                "type": "thread_forked_live",
-                "originalThreadId": thread_id,
-                "thread": new_thread,
-            })
-            return active_tid, new_thread
-        if "active writer" not in err_l:
-            raise
-        fork_params: Dict[str, Any] = {"threadId": thread_id}
-        if approval_policy:
-            fork_params["approvalPolicy"] = approval_policy
-            fork_params["sandbox"] = "danger-full-access" if approval_policy == "never" else "workspace-write"
-        if model:
-            fork_params["model"] = model
-        forked = await worker.request("thread/fork", fork_params, timeout=30.0)
-        forked_thread = forked.get("thread", {})
-        active_tid = forked_thread.get("id") or thread_id
-        if forked_thread.get("path"):
-            watcher.watch(active_tid, forked_thread["path"])
-        await bridge.broadcast({
-            "type": "thread_forked_live",
-            "originalThreadId": thread_id,
-            "thread": forked_thread,
-        })
-        return active_tid, forked_thread
+        resumed = await worker.request("thread/resume", params, timeout=30.0)
+    except RuntimeError as exc:
+        if "active writer" in str(exc).lower():
+            raise HTTPException(status_code=409, detail="Desktop owns this chat. The prompt was not sent to a different chat. Use Desktop to continue or wait until its writer is released.") from exc
+        if "no rollout found" in str(exc).lower():
+            raise HTTPException(status_code=404, detail="This chat has not been saved by Desktop yet. Save/start it on Desktop before sending remotely.") from exc
+        raise
+    thread = resumed.get("thread", {})
+    if thread.get("path"):
+        watcher.watch(thread_id, thread["path"])
+    return thread_id, None
 
 
 async def _desktop_collaboration_modes() -> Dict[str, Any]:
@@ -2277,6 +2342,89 @@ async def api_desktop_context(thread_id: str, request: Request):
 async def api_thread_send(thread_id: str, request: Request):
     require_auth(request)
     body = await request.json()
+    if not isinstance(body, dict):
+        raise HTTPException(status_code=400, detail='Message must be a JSON object')
+    request_id = body.get('clientRequestId') or str(uuid.uuid4())
+    if not isinstance(request_id, str) or not re.fullmatch(r'[A-Za-z0-9_-]{1,128}', request_id):
+        raise HTTPException(status_code=400, detail='Invalid clientRequestId')
+    store = delivery_store()
+    try:
+        prior = await delivery_disk(store.begin, thread_id, request_id, body)
+    except DeliveryConflict as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    if prior:
+        return {**prior, 'syncRevision': _SYNC_REVISIONS.get(thread_id, 0), 'syncEpoch': _SYNC_EPOCH}
+    try:
+        response = await _send_thread_input(thread_id, body)
+        response['threadId'] = thread_id
+        response['clientRequestId'] = request_id
+        response['turnId'] = response.get('turnId') or (response.get('turn') or {}).get('id')
+        response['item'] = {'id': 'remote-' + request_id, 'type': 'userMessage', 'clientRequestId': request_id,
+                            'content': ([{'type': 'text', 'text': body['text'].strip()}] if body.get('text') else []) + (body.get('attachments') or [])}
+        response['syncRevision'] = invalidate_thread(thread_id)
+        response['syncEpoch'] = _SYNC_EPOCH
+        await delivery_disk(store.finish, thread_id, request_id, 'accepted', response)
+        await bridge.broadcast({'type': 'message_accepted', **response})
+        await bridge.broadcast({'type': 'thread_changed', 'threadId': thread_id})
+        return response
+    except HTTPException as exc:
+        await delivery_disk(store.finish, thread_id, request_id, 'failed' if exc.status_code < 500 else 'uncertain')
+        raise
+    except (TimeoutError, asyncio.CancelledError, ConnectionError):
+        await delivery_disk(store.finish, thread_id, request_id, 'uncertain')
+        raise
+    except RuntimeError:
+        await delivery_disk(store.finish, thread_id, request_id, 'failed')
+        raise
+    except Exception:
+        await delivery_disk(store.finish, thread_id, request_id, 'uncertain')
+        raise
+
+
+async def _send_via_desktop(thread_id, body):
+    """Use the existing Desktop tools context when launched from a Codex chat."""
+    pipe = os.environ.get('CODEX_APP_TOOLS_PIPE_PATH')
+    caller_id = os.environ.get('CODEX_THREAD_ID')
+    if not pipe or not caller_id or body.get('attachments') or body.get('steerOnly') or body.get('planMode') is True or body.get('collaborationMode') == 'plan':
+        return None
+    node = shutil.which('node')
+    if not node:
+        return None
+    caller = await bridge.request('thread/read', {'threadId': caller_id, 'includeTurns': True}, timeout=10)
+    turns = (caller.get('thread') or {}).get('turns') or []
+    turn_id = next((t.get('id') for t in reversed(turns) if t.get('status') == 'inProgress'), None)
+    if not turn_id and turns:
+        turn_id = turns[-1].get('id')
+    if not turn_id:
+        return None
+    target = await bridge.request('thread/read', {'threadId': thread_id, 'includeTurns': True}, timeout=10)
+    baseline = [i.get('id') for turn in (target.get('thread') or {}).get('turns', []) for i in turn.get('items', []) if i.get('type') == 'userMessage']
+    arguments = {'threadId': thread_id, 'prompt': body['text']}
+    if body.get('model'):
+        arguments['model'] = body['model']
+    if body.get('effort'):
+        arguments['thinking'] = body['effort']
+    request = {'jsonrpc': '2.0', 'id': uuid.uuid4().hex, 'method': 'tools/call',
+               'params': {'arguments': arguments, 'callerSource': 'codex', 'callId': uuid.uuid4().hex,
+                          'namespace': 'codex_app', 'threadId': caller_id, 'turnId': turn_id,
+                          'tool': 'send_message_to_thread', 'hostId': 'local'}}
+    process = await asyncio.create_subprocess_exec(node, str(APP_DIR / 'scripts' / 'desktop_tools.cjs'),
+                    stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
+    output, _ = await process.communicate(json.dumps(request).encode())
+    value = json.loads(output)
+    if value.get('uncertain'):
+        raise TimeoutError('Desktop delivery was not acknowledged; refresh before retrying')
+    if value.get('error'):
+        raise HTTPException(status_code=409, detail='Desktop declined the remote prompt. It was not redirected to another chat.')
+    result = value.get('result') or {}
+    if result.get('isError'):
+        raise HTTPException(status_code=409, detail='Desktop could not send this prompt to the selected chat.')
+    if not result:
+        raise TimeoutError('Desktop returned no delivery acknowledgement')
+    return {'mode': 'desktop', 'deliveryTarget': 'desktop', 'baselineIds': baseline}
+
+
+async def _send_thread_input(thread_id: str, body: Dict[str, Any]):
     text = (body.get("text") or "").strip()
     attachments = body.get("attachments") or []
     if not isinstance(attachments, list) or any(not isinstance(att, dict) for att in attachments):
@@ -2308,6 +2456,10 @@ async def api_thread_send(thread_id: str, request: Request):
             user_input.append({"type": "mention", "name": att["name"], "path": att["path"]})
         else:
             raise HTTPException(status_code=400, detail="Unsupported or incomplete attachment")
+
+    direct = await _send_via_desktop(thread_id, body)
+    if direct is not None:
+        return direct
 
     if body.get("steerOnly") is True:
         # Do not resume/fork/start when a user explicitly targets a running agent.
@@ -2359,8 +2511,8 @@ async def api_thread_send(thread_id: str, request: Request):
                     timeout=20.0,
                 )
                 return {"mode": "steer", **steer_res}
-            except RuntimeError:
-                pass
+            except RuntimeError as exc:
+                raise HTTPException(status_code=409, detail=f'The active turn could not accept the prompt: {exc}') from exc
 
         turn_params: Dict[str, Any] = {
             "threadId": active_tid,
@@ -2612,6 +2764,15 @@ async def api_thread_revert(thread_id: str, request: Request):
         raise HTTPException(status_code=400, detail="beforeTurnId required")
     async with worker_pool.session(thread_id, mark_persisted=True) as sess:
         res = await sess.worker.request("thread/revert", {"threadId": thread_id, "beforeTurnId": before_turn_id}, timeout=20.0)
+        reverted_thread = res.get('thread')
+        if not isinstance(reverted_thread, dict):
+            fresh = await sess.worker.request("thread/read", {"threadId": thread_id, "includeTurns": True}, timeout=20.0)
+            reverted_thread = fresh.get('thread') or {}
+        await delivery_disk(delivery_store().retire_after_revert, thread_id, reverted_thread.get('turns') or [])
+        watcher.live_turns.pop(thread_id, None)
+        watcher.current_turn.pop(thread_id, None)
+        invalidate_thread(thread_id)
+        await bridge.broadcast({"type": "thread_changed", "threadId": thread_id})
         return {"ok": True, "result": res}
 
 
@@ -3032,13 +3193,14 @@ async def websocket_endpoint(websocket: WebSocket):
             "appServerOnline": bool(bridge.initialized and bridge.proc and bridge.proc.returncode is None),
             "pendingApprovals": list(bridge.pending_approvals.values()),
             "activeThreads": dict(watcher.active_threads),
+            "syncRevision": dict(_SYNC_REVISIONS), "syncEpoch": _SYNC_EPOCH,
         }))
         while True:
             msg = await websocket.receive_text()
             try:
                 data = json.loads(msg)
                 if data.get("type") == "watch" and data.get("threadId"):
-                    tr = await bridge.request("thread/read", {"threadId": data["threadId"], "includeTurns": False})
+                    tr = await _read_thread(data['threadId'])
                     p = tr.get("thread", {}).get("path")
                     if p:
                         watcher.watch(data["threadId"], p)
@@ -3084,26 +3246,47 @@ def api_qr(request: Request):
     return Response(content=svg, media_type="image/svg+xml")
 
 
-app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
-
-
 @app.get("/")
 async def root():
-    return FileResponse(
-        str(STATIC_DIR / "index.html"),
-        headers={"Cache-Control": "no-store, no-cache, must-revalidate", "Pragma": "no-cache"},
+    native_index = APP_DIR / "mobile" / "dist-web" / "index.html"
+    if native_index.is_file():
+        return FileResponse(
+            str(native_index),
+            headers={"Cache-Control": "no-store, no-cache, must-revalidate", "Pragma": "no-cache"},
+        )
+    return Response(
+        content=("Codex Remote host is running. Export the shared React Native web client with "
+                 "npm run export:web in mobile/, or connect using the React Native app."),
+        media_type="text/plain",
+        headers={"Cache-Control": "no-store"},
     )
 
 
 @app.get("/manifest.json")
 async def manifest():
-    return FileResponse(str(STATIC_DIR / "manifest.json"))
+    native_manifest = APP_DIR / "mobile" / "dist-web" / "manifest.json"
+    if native_manifest.is_file():
+        return FileResponse(str(native_manifest))
+    raise HTTPException(status_code=404, detail="The native web export is not installed")
+
+
+@app.get('/{web_path:path}')
+async def native_web(web_path: str):
+    directory = (APP_DIR / 'mobile' / 'dist-web').resolve()
+    target = (directory / web_path).resolve()
+    if not target.is_relative_to(directory) or web_path.startswith(('api/', 'ws', 'static/')):
+        raise HTTPException(status_code=404, detail='Not found')
+    if target.is_file():
+        return FileResponse(str(target))
+    # Expo Router client routes must survive reload/deep links. Missing assets remain 404.
+    if not Path(web_path).suffix and (directory / 'index.html').is_file():
+        return FileResponse(str(directory / 'index.html'), headers={'Cache-Control': 'no-store'})
+    raise HTTPException(status_code=404, detail='Not found')
 
 
 if __name__ == "__main__":
     if "--tunnel" in sys.argv:
         os.environ["CODEX_REMOTE_TUNNEL"] = "1"
-    STATIC_DIR.mkdir(parents=True, exist_ok=True)
     port = DEFAULT_PORT
     print(f"============================================================")
     print(f"  CODEX REMOTE CONTROL SERVER")

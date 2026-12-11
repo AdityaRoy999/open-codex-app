@@ -1,0 +1,25 @@
+export type Command = { id:string; label:string; detail:string; icon:string; destination?:string; action?:string; confirm?:boolean };
+export const commands:Command[]=[
+  {id:'archive',label:'Archive chat',detail:'Move this chat to Archived',icon:'archive-linear',action:'archive'},
+  {id:'branch',label:'Branch chat',detail:'Fork this chat in its workspace',icon:'git-branch-linear',action:'fork'},
+  {id:'review',label:'Code review',detail:'Review changes or compare a branch',icon:'bug-linear',destination:'changes'},
+  {id:'compact',label:'Compact context',detail:'Reduce chat context',icon:'restart-linear',action:'compact'},
+  {id:'feedback',label:'Share feedback',detail:'Share chat details using the native share sheet',icon:'chat-round-dots-linear'},
+  {id:'goal',label:'Set goal',detail:'Manage this chat goal',icon:'target-linear',destination:'run'},
+  {id:'mcp',label:'MCP servers',detail:'View tools and reload servers',icon:'server-cog-linear'},
+  {id:'new',label:'New chat',detail:'Start in the same workspace',icon:'add-circle-linear'},
+  {id:'delete',label:'Delete chat',detail:'Permanently remove this chat',icon:'trash-bin-trash-linear',action:'delete',confirm:true},
+  {id:'pin',label:'Pin or unpin chat',detail:'Keep this chat in Pinned',icon:'pin-linear',action:'pin'},
+  {id:'plan',label:'Plan mode',detail:'Use the host’s advertised collaboration mode',icon:'lightbulb-bolt-linear'},
+  {id:'rename',label:'Rename chat',detail:'Change the chat title',icon:'pen-new-square-linear'},
+  {id:'settings',label:'Settings and features',detail:'Models, providers, features and skills',icon:'settings-linear'},
+  {id:'side',label:'New side chat',detail:'Start a separate chat in the same project',icon:'add-square-linear'},
+  {id:'sketch',label:'Draw a sketch',detail:'Attach a native drawing',icon:'palette-linear'},
+  {id:'status',label:'Chat status',detail:'Context, model and token usage',icon:'speedometer-middle-linear',destination:'run'},
+  {id:'model',label:'Model and effort',detail:'Choose a model for the next turn',icon:'cpu-linear'},
+  {id:'files',label:'Workspace files',detail:'Browse and attach files',icon:'folder-linear'},
+  {id:'shell',label:'Run shell command',detail:'Run a command on the host',icon:'code-linear',destination:'run'},
+  {id:'subagents',label:'Subagents',detail:'Watch and control attached agents',icon:'users-group-rounded-linear',destination:'subagents'},
+  {id:'search',label:'Search transcript',detail:'Search active and archived chats',icon:'magnifer-line-duotone',destination:'search'},
+];
+export function filterCommands(text:string){const query=text.trim().replace(/^\//,'').toLowerCase();return commands.filter(command=>command.id.includes(query)||command.label.toLowerCase().includes(query));}

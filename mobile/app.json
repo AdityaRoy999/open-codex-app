@@ -1,0 +1,53 @@
+{
+  "expo": {
+    "name": "Codex Remote",
+    "slug": "codex-remote",
+    "version": "1.1.0",
+    "orientation": "default",
+    "icon": "./assets/icon.png",
+    "userInterfaceStyle": "light",
+    "scheme": "codexremote",
+    "ios": {
+      "supportsTablet": true,
+      "bundleIdentifier": "com.adityaroy.opencodex",
+      "buildNumber": "8",
+      "infoPlist": {
+        "NSLocalNetworkUsageDescription": "Connect to your Codex desktop host on your local network.",
+        "NSAppTransportSecurity": {"NSAllowsLocalNetworking": true, "NSAllowsArbitraryLoads": true},
+        "NSPhotoLibraryUsageDescription": "Codex Remote uses your photos when you attach an image to a Codex chat.",
+        "NSUserNotificationsUsageDescription": "Codex Remote sends notifications when a watched Codex chat needs your attention."
+      }
+    },
+    "android": {
+      "adaptiveIcon": {
+        "backgroundColor": "#E6F4FE",
+        "foregroundImage": "./assets/android-icon-foreground.png",
+        "backgroundImage": "./assets/android-icon-background.png",
+        "monochromeImage": "./assets/android-icon-monochrome.png"
+      },
+      "predictiveBackGestureEnabled": false
+    },
+    "web": {
+      "favicon": "./assets/favicon.png"
+    },
+    "plugins": [
+      "expo-secure-store",
+      "expo-sqlite",
+      "expo-router",
+      [
+        "expo-image-picker",
+        {
+          "photosPermission": "Codex Remote uses your photos when you attach an image to a Codex chat."
+        }
+      ],
+      [
+        "expo-notifications",
+        {
+          "requestPermissions": true
+        }
+      ],
+      "expo-sharing",
+      ["expo-camera", {"cameraPermission":"Scan the pairing QR code shown by your Codex desktop host.","microphonePermission":false,"recordAudioAndroid":false}]
+    ]
+  }
+}

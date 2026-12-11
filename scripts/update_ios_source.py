@@ -33,6 +33,7 @@ def update_source(ipa_path, source_path, repository):
         date=datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         downloadURL=f"https://github.com/{repository}/releases/download/{tag}/{ipa_path.name}",
         minOSVersion=info["MinimumOSVersion"],
+        localizedDescription="Native Expo / React Native app with durable chat state, native image attachments, chat and project controls, and Apple Liquid Glass on supported iOS versions. Requires the updated desktop host for synchronization.",
     )
     # SideStore also verifies privacy declarations against the packaged app.
     app.setdefault("appPermissions", {})["privacy"] = {

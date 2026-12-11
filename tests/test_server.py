@@ -71,10 +71,12 @@ class BackendTests(unittest.IsolatedAsyncioTestCase):
         self.root = Path(self.temp.name)
         server._FAST_CACHE.clear()
         server._REFRESH_TASKS.clear()
+        server._SYNC_REVISIONS.clear()
         self.patches = [patch.object(server, "APP_DIR", self.root),
                         patch.object(server, "CODEX_HOME", self.root),
                         patch.object(server, "CONFIG_STATE_FILE", self.root / "state.json"),
                         patch.object(server, "AUTH_STATE", {"pin": "test-pin", "secret": "test-secret"}),
+                        patch.object(server, "_send_via_desktop", AsyncMock(return_value=None)),
                         patch.object(server, "bridge", server.CodexAppServerBridge()),
                         patch.object(server.CodexAppServerBridge, "start", AsyncMock(side_effect=AssertionError("Live Codex start forbidden in tests")))]
         for item in self.patches:

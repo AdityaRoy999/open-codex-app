@@ -1,0 +1,20 @@
+import React,{useEffect,useRef,useState} from 'react';
+import {ActivityIndicator,Alert,FlatList,Pressable,ScrollView,Text,View} from 'react-native';
+import {router,useLocalSearchParams} from 'expo-router';
+import {useRemote} from '../../state/Provider';
+import {FileEntry} from '../../core/types';
+import {queueAttachment} from '../../core/pendingAttachments';
+import {Button,Field,IconButton,s} from '../../ui/primitives';
+import {Sheet} from '../../ui/Sheet';
+import {colors} from '../../ui/theme';
+import {SolarIcon} from '../../ui/solar';
+
+export default function Files(){
+  const params=useLocalSearchParams<{id:string;path?:string}>();const id=String(params.id);const{details,threads,listFiles,readFile}=useRemote();const thread=details[id]?.thread??threads.find(t=>t.id===id);const root=thread?.cwd??'';
+  const[folder,setFolder]=useState(root);const[query,setQuery]=useState('');const[files,setFiles]=useState<FileEntry[]>([]);const[loading,setLoading]=useState(true);const[error,setError]=useState('');const[opened,setOpened]=useState<{path:string;name:string;content:string}|null>(null);const[opening,setOpening]=useState(false);const seq=useRef(0);
+  useEffect(()=>{let active=true;const generation=++seq.current;const timer=setTimeout(()=>{setLoading(true);listFiles(id,folder||root,query).then(result=>{if(active&&seq.current===generation){setFiles(result);setError('');}}).catch(e=>{if(active)setError(e instanceof Error?e.message:'Could not list files.');}).finally(()=>{if(active)setLoading(false);});},query?220:0);return()=>{active=false;clearTimeout(timer);};},[id,folder,root,query,listFiles]);
+  useEffect(()=>{if(!params.path)return;let active=true;void readFile(params.path,root).then(file=>{if(active)setOpened(file);}).catch(e=>{if(active)setError(e instanceof Error?e.message:'Could not open file.');});return()=>{active=false;};},[params.path,readFile,root]);
+  const open=async(file:FileEntry)=>{if(file.isDir){setFolder(file.path);setQuery('');return;}setOpening(true);try{setOpened(await readFile(file.path,root));}catch(e){Alert.alert('Could not open file',e instanceof Error?e.message:'Try again.');}finally{setOpening(false);}};
+  const attach=(file:FileEntry)=>{queueAttachment(id,{type:'mention',path:file.path,name:file.name});router.back();};const parent=(folder||root).replace(/[\\/]+$/,'').replace(/[\\/][^\\/]+$/,'')||root;
+  return <View style={s.screen}><View style={{padding:16,gap:10}}><View style={{flexDirection:'row',alignItems:'center'}}><IconButton icon="back" label="Back to chat" onPress={()=>router.back()}/><View style={{flex:1}}><Text style={s.title}>Files</Text><Text numberOfLines={1} style={s.muted}>{folder||root}</Text></View>{folder&&folder!==root&&<IconButton icon="alt-arrow-up-linear" label="Parent folder" onPress={()=>setFolder(parent)}/>}</View><Field placeholder="Search workspace files" value={query} onChangeText={setQuery}/>{!!error&&<Text accessibilityRole="alert" style={s.error}>{error}</Text>}</View>{loading?<ActivityIndicator color={colors.accent}/>:<FlatList data={files} keyExtractor={file=>file.path} contentContainerStyle={{padding:16,gap:8}} renderItem={({item:file})=><Pressable accessibilityRole="button" accessibilityLabel={`Open ${file.name}`} onPress={()=>void open(file)} style={{minHeight:52,flexDirection:'row',gap:12,alignItems:'center'}}><SolarIcon name={file.isDir?'folder':'file'}/><Text numberOfLines={1} style={{color:colors.text,flex:1,fontSize:16}}>{file.name}</Text><IconButton icon="add" label={`Attach ${file.name}`} onPress={()=>attach(file)}/></Pressable>}/>}<Sheet title={opened?.name??'File preview'} visible={!!opened||opening} onClose={()=>setOpened(null)}>{opening?<ActivityIndicator/>:<><Text selectable style={s.muted}>{opened?.path}</Text><ScrollView horizontal><Text selectable style={{fontFamily:'Menlo',fontSize:13,lineHeight:20,color:colors.text}}>{opened?.content}</Text></ScrollView><Button title="Attach file" icon="paperclip" onPress={()=>opened&&attach(opened)}/></>}</Sheet></View>;
+}

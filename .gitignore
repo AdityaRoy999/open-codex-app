@@ -1,6 +1,16 @@
 __pycache__/
 *.pyc
 .remote_state.json
+.remote_sync.sqlite*
+mobile/.expo/
+mobile/ios/
+mobile/android/
+mobile/dist/
+mobile/dist-web/
+mobile/dist-ios/
+mobile/.claude/
+mobile/build/
+dist/
 uploads/
 .DS_Store
 ios/CodexRemote/build/
@@ -8,3 +18,4 @@ ios/CodexRemote/CodexRemote.xcodeproj/
 *.ipa
 *.xcarchive
 node_modules/
+.local/

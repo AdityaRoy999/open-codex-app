@@ -19,7 +19,7 @@ from PIL import Image
 def main() -> None:
     root = Path(__file__).resolve().parent
     source = root / "icon-source" / "codex-mark.png"
-    output = root / "CodexRemote" / "Assets.xcassets" / "AppIcon.appiconset" / "AppIcon-1024.png"
+    output = root.parent / "mobile" / "assets" / "icon.png"
     mark = Image.open(source).convert("RGBA")
     mark = mark.resize((1024, 1024), Image.Resampling.LANCZOS)
     # iOS supplies the home-screen corner mask. Fill the full square and remove

@@ -1,0 +1,11 @@
+import assert from 'node:assert/strict';
+import { applySnapshot, reconcileOutbox, validateAcceptance } from '../src/core/reconcile';
+import { Accepted, Outbox, Snapshot } from '../src/core/types';
+const row: Outbox = { host: 'h', threadId: 't', clientRequestId: 'r1', payload: { text: 'same', model: null, effort: null, attachments: [], approvalPolicy: 'on-request', activeTurnId: null }, createdAt: 1, status: 'sending', baseline: [] };
+const snap: Snapshot = { syncEpoch: 'e1', syncRevision: 4, pendingMessages: [{ threadId: 't', clientRequestId: 'r1', type: 'userMessage', id: 'i1', text: 'same' }], thread: { id: 't', turns: [{ id: 'turn1', status: 'completed', items: [{ id: 'i1', type: 'userMessage', text: 'same', clientRequestId: 'r1' }] }] } };
+const receipt: Accepted = { threadId: 't', clientRequestId: 'r1', mode: 'desktop', syncRevision: 4, syncEpoch: 'e1', turn: null, item: snap.thread.turns![0].items[0] };
+assert.equal(validateAcceptance(receipt, row).mode, 'desktop');
+assert.deepEqual(reconcileOutbox([row], snap).settled, ['r1']);
+assert.equal(applySnapshot(undefined, snap, 0)?.epoch, 'e1');
+assert.equal(applySnapshot({ thread: snap.thread, revision: 99, epoch: 'old', generation: 4 }, { ...snap, syncRevision: 1, syncEpoch: 'new' }, 4)?.revision, 1);
+console.log('reconcile tests passed');
