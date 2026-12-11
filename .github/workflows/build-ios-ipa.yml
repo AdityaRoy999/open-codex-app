@@ -120,11 +120,20 @@ jobs:
 
       - name: Publish verified SideStore source
         run: |
+          set -euo pipefail
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add apps.json
-          if ! git diff --staged --quiet; then
-            git commit -m "chore: sync SideStore source to packaged native app [skip ci]"
-            git pull --rebase origin main
-            git push origin main
+          # Expo prebuild and icon generation can modify tracked build inputs.
+          # Publish only the verified source from a clean checkout of current main.
+          source_checkout="$RUNNER_TEMP/sidestore-source"
+          git fetch origin main
+          git worktree add --detach "$source_checkout" origin/main
+          trap 'git worktree remove --force "$source_checkout"' EXIT
+          python3 scripts/update_ios_source.py "$PWD/dist/CodexRemote.ipa" --source "$source_checkout/apps.json"
+          git -C "$source_checkout" add apps.json
+          if git -C "$source_checkout" diff --staged --quiet; then
+            exit 0
           fi
+          git -C "$source_checkout" commit -m "chore: sync SideStore source to packaged native app [skip ci]"
+          git -C "$source_checkout" pull --rebase origin main
+          git -C "$source_checkout" push origin HEAD:main
